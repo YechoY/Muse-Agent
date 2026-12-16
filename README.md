@@ -1,18 +1,34 @@
-# Muse 缪斯
+# Muse
 
-一个面向个人使用的小型 AI Agent 运行时：**工具调用循环 + 插件化扩展 + 长期记忆 + 混合检索 RAG**。
-不依赖 LangChain / LlamaIndex 等 Agent 框架，核心循环、上下文管理和工具协议都是自研的，方便理解每一层的边界，也方便按需改造。
+**A small, framework-free AI agent runtime in Python** — tool-calling loop, plugins & MCP, streaming, long-term memory, hybrid RAG, and a pass^k evaluation harness.
 
-## 能力一览
+面向个人使用的小型 AI Agent 运行时：**工具调用循环 + 插件化扩展 + 长期记忆 + 混合检索 RAG**。不依赖 LangChain / LlamaIndex 等 Agent 框架，核心循环、上下文管理和工具协议都是自研的，方便理解每一层的边界，也方便按需改造。
 
-- **Agent 循环**：OpenAI 兼容的 function calling 循环，带预算控制（最大步数、token 预算、全局超时、单工具超时、重试）、上下文裁剪与历史压缩；支持流式输出（`on_token` 回答、`on_reasoning` 思考、`on_tool` 工具事件回调；CLI 用 rich 着色实时打印，`--hide-thinking` 可隐藏思考）
-- **工具系统**：内置文件读写、`get_time`、长期记忆 `remember` / `forget`，以及 RAG 工具 `rag_search` / `rag_list_collections`
-- **插件系统**：扫描 `plugins/<name>/plugin.yaml`，单个插件失败不影响启动，也不会拖垮启动流程；已内置天气插件（走多能力 API 服务商，密钥与地址都在插件配置里）
-- **MCP 外部生态**：MCP 客户端是一个普通插件（`plugins/mcp_client`），在它的 `plugin.yaml` 的 `settings.servers` 里加一项就能接入任意 stdio MCP server（握手 → `tools/list` → `tools/call`），工具自动以 `<server>__<tool>` 注册；命名空间避免撞名，单个 server 连不上只记提示、不影响其他 server 和 Agent 启动
-- **长期记忆（v2）**：SQLite 单库 `data/memory/memory.db`（WAL + 事务），记忆按 `scope / category / subject / content / importance / status` 建模，全字段见 [docs/MEMORY_DESIGN.md](docs/MEMORY_DESIGN.md)；模型通过 `remember` / `memory_recall` / `memory_list` / `memory_update` / `memory_forget` 主动读写，同 `subject` 新值取代旧值并保留历史（`memory_history`），可软删除、可追溯；召回 = 常驻画像（高重要度 profile/preference）+ FTS5/BM25 按需 top-k（可选向量 RRF 融合，配置 `memory.use_vectors`，异常自动降级），每轮按当前输入重新召回
-- **记忆评测**：`python -m muse.eval.memory` 跑确定性跨会话场景（写入/去重/取代/遗忘/隔离/向量融合），输出 Recall@k / MRR / Top-1 / 过期泄漏数，报告写入 `reports/`
-- **混合检索 RAG**：BM25 + 向量召回 → RRF 融合 → 云端/本地 rerank → 相关性阈值拒答；回答强制 `[片段N]` 引用
-- **评测**：30 条固定 RAG 评测集（20 正样本 + 10 负样本），检索层（召回 / top-1 / 负样本拒答 / 延迟）与端到端回答（正确性 / 引用 / 拒答）分开统计；另有 Agent 任务的 pass^k / pass@k 评测
+![Python](https://img.shields.io/badge/python-3.13-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
+![Tests](https://img.shields.io/badge/tests-161%20passed-brightgreen)
+
+<!-- TODO: 录一段真实对话后替换为 ![demo](docs/images/demo.png) -->
+
+## 实测数据
+
+| 能力 | 结果 |
+| --- | --- |
+| Agent 任务可靠性 | **pass^3 24/24**（24 条任务 × 3 轮，每条任务独立工作区） |
+| RAG 严格模式 | 正样本 **20/20**、负样本拒答 **10/10**、top-1 命中 19/20 |
+| 记忆召回 | Recall@8 **100%**、MRR **0.92**（47 条记忆 / 21 条查询） |
+| 单元测试 | **161 passed** |
+
+数字来自 `reports/` 下的评测报告（不入库），复现命令见「评测」小节。
+
+## 它做了什么
+
+- **工具调用循环**：预算控制（步数 / token / 全局超时 / 单工具超时 / 重试）、上下文裁剪、历史压缩、流式输出（`on_token` / `on_reasoning` / `on_tool`）
+- **插件系统**：扫描 `plugins/<name>/plugin.yaml` 自动发现，单插件失败只记错误、不影响启动
+- **MCP**：客户端做成普通插件（`plugins/mcp_client`），加一条配置接入任意 stdio server，工具自动以 `<server>__<tool>` 注册
+- **长期记忆**：SQLite（WAL + 事务）+ FTS5/BM25 召回，同 `subject` 新值取代旧值并保留 `memory_history` 审计
+- **混合检索**：BM25 + 向量召回 → RRF 融合 → rerank → 相关性阈值拒答，回答强制 `[片段N]` 引用
+- **评测**：RAGAS 五指标 + 失败归因、记忆 Recall@k / MRR、Agent 任务 pass^k
 
 ## 快速开始
 
@@ -33,6 +49,31 @@ uv run python main.py
 
 不想装包时也可以用 `$env:PYTHONPATH="src"` 后运行 `python main.py`。
 
+## 架构
+
+```mermaid
+graph TD
+  CLI["CLI / main.py"] --> LOOP["Agent 循环 core/loop"]
+  LOOP --> LLM["LLM Provider<br/>OpenAI 兼容接口"]
+  LLM --> LOOP
+  LOOP --> TOOLS["工具注册表 tools/"]
+  TOOLS --> BUILTIN["内置工具<br/>文件 · 时间 · 记忆"]
+  TOOLS --> PLUG["插件 plugins/*"]
+  PLUG --> MCP["MCP 客户端<br/>stdio server"]
+  LOOP --> MEM["长期记忆<br/>SQLite + FTS5/BM25"]
+  LOOP --> RAG["RAG 检索"]
+  RAG --> BM["BM25 召回"]
+  RAG --> DN["向量召回"]
+  BM --> RRF["RRF 融合"]
+  DN --> RRF
+  RRF --> RR["Rerank + 阈值拒答"]
+  RR --> LOOP
+  LOOP --> CLI
+  CLI -.-> EVAL["评测：RAG 指标 / 记忆召回 / pass^k"]
+```
+
+两个刻意的边界：**插件是扩展单位，MCP 只是通信协议**，所以 MCP 客户端不内置在核心里，而是 `plugins/mcp_client`；**评测不进运行时链路**，只消费运行时产出的报告与轨迹。
+
 ## 配置分层
 
 | 文件 | 放什么 | 是否入库 |
@@ -45,6 +86,30 @@ uv run python main.py
 - 任意配置项可用环境变量覆盖，对应关系在 `src/muse/config.py` 的 `ENV_OVERRIDES`
 - `MUSE_CONFIG` 可指向另一份 YAML，便于切换环境
 - 密钥永远只从环境变量读，不写进 YAML
+
+## 目录结构
+
+```
+config/          运行配置（muse.yaml）
+prompts/         系统提示词
+plugins/         插件（weather: 天气查询；mcp_client: 连接外部 stdio MCP server）
+src/muse/
+  app/           入口（main、插件 CLI）
+  core/          Agent 循环、上下文、消息、工具注册
+  memory/       记忆：契约、SQLite 存储、FTS 分词、写入管线、召回、可选向量
+  providers/     LLM 客户端
+  tools/         内置工具（文件读写、时间、记忆、RAG 工具）
+  rag/           语料入库、混合检索、重排、引用
+  jieba_env.py   jieba 缓存目录（data/cache/jieba）与日志的统一配置
+  persona/       人格与系统提示词组装
+  mcp/           MCP 协议层（client 协议客户端 / 示例 server）
+  eval/          评测任务与报告
+data/
+  corpus/        原始语料（txt）
+  eval/          固定评测集
+  memory/ sessions/ traces/ workspace/ rag/chroma/   运行时数据
+tests/           pytest 测试（161 条，`uv run pytest -q`）
+```
 
 ## RAG 使用
 
@@ -98,7 +163,12 @@ uv run python -m muse.eval.rag --answers --strict --judge
 | answer_correctness 回答正确性 | 官方 Factual(0.75)+Semantic(0.25) 连续分；负样本的 reference 是“应拒答、不编造” | 全部有 reference 的样本（负样本用统一拒答参考） |
 | answer_relevancy 回答相关性 | 回答是否切题（生成反向问题算相似度） | 正样本 |
 
-裁判模型走 `config/muse.yaml` 的 `eval.judge_model`（当前 `qwen4-max`，留空则用 `llm.model`；`EVAL_JUDGE_MODEL` 可临时覆盖），超时 `eval.judge_timeout_seconds`、并发 `eval.judge_workers` 也在配置里；命令行 `--judge-model` / `--judge-workers` 可单次覆盖。只走标准 OpenAI 兼容接口（`llm_factory(..., max_tokens=4096)`），不做模型专属适配；换裁判只改配置。这是官方 ragas 的 LLM 裁判，不是人工金标；每条明细落在报告 `sections.answers.rows[*].quality`（官方 collections 指标只给分数/理由文本），可抽查。单条失败只记 `error` 不会让整个评测崩。官方 `answer_correctness` 对"短参考答案 + 详细信息更多的正确回答"会扣分（多出的正确细节被算 FP），只作质量参考，**不参与通过/不通过的二元判定**；通过与否由确定性规则 `answer_ok` 决定，裁判仅用于 `context_recall` 归因和 `judge_failed` 标记（见 `src/muse/eval/diagnose.py`）。
+<details>
+<summary>裁判与指标口径说明</summary>
+
+裁判模型走 `config/muse.yaml` 的 `eval.judge_model`（当前 `deepseek-v4-pro`，留空则用 `llm.model`；`EVAL_JUDGE_MODEL` 可临时覆盖），超时 `eval.judge_timeout_seconds`、并发 `eval.judge_workers` 也在配置里；命令行 `--judge-model` / `--judge-workers` 可单次覆盖。只走标准 OpenAI 兼容接口（`llm_factory(..., max_tokens=4096)`），不做模型专属适配；换裁判只改配置。这是官方 ragas 的 LLM 裁判，不是人工金标；每条明细落在报告 `sections.answers.rows[*].quality`（官方 collections 指标只给分数/理由文本），可抽查。单条失败只记 `error` 不会让整个评测崩。官方 `answer_correctness` 对"短参考答案 + 详细信息更多的正确回答"会扣分（多出的正确细节被算 FP），只作质量参考，**不参与通过/不通过的二元判定**；通过与否由确定性规则 `answer_ok` 决定，裁判仅用于 `context_recall` 归因和 `judge_failed` 标记（见 `src/muse/eval/diagnose.py`）。
+
+</details>
 
 **失败归因**（`src/muse/eval/diagnose.py`）：回答评测每跑完一次都会写 `sections.answers.summary.failure_attribution`，把未通过确定性规则（`answer_ok`）的用例按证据链归到一个主因——没有调用检索（no_retrieval_call）、检索为空/被阈值过滤/降级、证据没被检索到（evidence_not_retrieved / partially_retrieved）、缺引用（missing_citation）、答案不完整（answer_incomplete）、负样本过度作答（over_answer）、裁判调用失败（judge_failed）等；同时给出 `failed_ids`。逐条定位用的完整数据在 `rows[*].replies[*]`：`run_id`、`check`、`retrievals`（每条检索的候选数/降级/阈值过滤数/命中的片段与上下文原文）、以及 `quality`。`run_id` 与 `data/trace` 的运行日志对应，可以追到同一轮的工具调用。
 
@@ -116,7 +186,6 @@ uv run python -m muse.eval.run
 
 工作区默认落在 `data/eval_workspace`（`muse.eval` 包在导入配置前设好），不会碰 `data/workspace` 里的真实文件；要换目录用 `MUSE_WORKSPACE` 覆盖。**每条任务开跑前会切到一个全新空目录**（`data/eval_workspace/MMDD-HHMMSS-NNN/`），上一条任务的文件不可能残留；跑完可以随手删，不影响复现——报告里记的是判定结果，不是工作区路径。
 
-> 为什么不是“清空旧目录”：本机 Python 进程的删除会被文件系统层丢掉（`os.remove` 不报错但文件还在，`rmtree` 永远 `WinError 145`），清理不可靠，所以改成每条任务换新目录。
 
 报告写入 `reports/`（不入库），历史报告在 `reports/legacy/`。每跑完一条任务就落一次盘，中途崩了也留下跑过的证据；整轮结束后会在 `reports/SUMMARY.md` 顶部插一段可读摘要（时间、模型、pass^k、逐条结果），不用再手工 tee 日志。评测集在 `data/eval/rag_sanguo.json`。
 端到端模式下，开放对话类问题（知识库外的）可能被模型直接作答而非拒答，这是"个人助手 vs 严格客服"的模式边界，见「已知限制」。
@@ -156,43 +225,6 @@ settings:
 - 目前只实现 stdio transport，不是完整 MCP 规范（没有 SSE/HTTP、resources/prompts、sampling）
 - `src/muse/mcp/` 两层：`client.py` 协议客户端、`server.py` 最小示例 server
 
-## 目录结构
-
-```
-config/          运行配置（muse.yaml）
-prompts/         系统提示词
-plugins/         插件（weather: 天气查询；mcp_client: 连接外部 stdio MCP server）
-src/muse/
-  app/           入口（main、插件 CLI）
-  core/          Agent 循环、上下文、消息、工具注册
-  memory/       记忆：契约、SQLite 存储、FTS 分词、写入管线、召回、可选向量
-  providers/     LLM 客户端
-  tools/         内置工具（文件读写、时间、记忆、RAG 工具）
-  rag/           语料入库、混合检索、重排、引用
-  jieba_env.py   jieba 缓存目录（data/cache/jieba）与日志的统一配置
-  persona/       人格与系统提示词组装
-  mcp/           MCP 协议层（client 协议客户端 / 示例 server）
-  eval/          评测任务与报告
-data/
-  corpus/        原始语料（txt）
-  eval/          固定评测集
-  memory/ sessions/ traces/ workspace/ rag/chroma/   运行时数据
-tests/           pytest 测试（161 条，`uv run pytest -q`）
-```
-
-## 已知限制
-
-- **拒答模式边界**：默认是"个人助手 + 可选知识库检索"，开放问答可能绕过拒答；需要严格客服模式时打开 `rag.strict_knowledge_only`（或评测加 `--strict`），知识/事实类问题强制先 `rag_search`、只依据片段作答并标注引用，检索不到只说明未收录。最新一轮（2026-12-16，30 条集）严格模式正样本正确率 20/20、负样本拒答 10/10、top-1 命中 19/20；此前 p19 缺关键词"七星灯"、n05 拒答但附了无关片段被口径判 fail，两处已修复并回归。默认模式负样本因允许补库外常识，拒答口径不适用。
-- **检索指标口径**：正样本按"返回 top-n 中有片段包含全部关键词"计命中，top-1 另计；负样本按阈值拒答计；端到端负样本按"回答里出现拒答表述"判定，是字符串口径而非人工/语义评判
-- **入库格式**：仅 txt，扫描版 PDF / 图片 / 网页抓取尚未支持
-- **记忆召回指标是构造集**：`muse.eval.memory` 的 21 条查询为手工构造（47 条记忆、21 查询，Recall@8=100% / MRR=0.921）；规模小，只证明管线行为正确，不代表真实用户分布下的效果
-
-## 测试
-
-```bash
-uv run pytest -q
-```
-
 ## 记忆系统
 
 设计取舍、数据模型、写入管线与演进路线见 [docs/MEMORY_DESIGN.md](docs/MEMORY_DESIGN.md)。
@@ -222,3 +254,16 @@ python -m muse.memory.vectors index --force
 
 - 事实提取目前由模型在对话中主动调 `remember` 完成；自动抽取（consolidate）是预留接口，尚未接入每轮对话
 - 衰减/冷热排序、知识图谱、跨设备同步没有做，理由见设计文档
+
+## 已知限制
+
+- **拒答模式边界**：默认是"个人助手 + 可选知识库检索"，开放问答可能绕过拒答；需要严格客服模式时打开 `rag.strict_knowledge_only`（或评测加 `--strict`），知识/事实类问题强制先 `rag_search`、只依据片段作答并标注引用，检索不到只说明未收录。最新一轮（2026-12-16，30 条集）严格模式正样本正确率 20/20、负样本拒答 10/10、top-1 命中 19/20；此前 p19 缺关键词"七星灯"、n05 拒答但附了无关片段被口径判 fail，两处已修复并回归。默认模式负样本因允许补库外常识，拒答口径不适用。
+- **检索指标口径**：正样本按"返回 top-n 中有片段包含全部关键词"计命中，top-1 另计；负样本按阈值拒答计；端到端负样本按"回答里出现拒答表述"判定，是字符串口径而非人工/语义评判
+- **入库格式**：仅 txt，扫描版 PDF / 图片 / 网页抓取尚未支持
+- **记忆召回指标是构造集**：`muse.eval.memory` 的 21 条查询为手工构造（47 条记忆、21 查询，Recall@8=100% / MRR=0.921）；规模小，只证明管线行为正确，不代表真实用户分布下的效果
+
+## 测试
+
+```bash
+uv run pytest -q
+```
