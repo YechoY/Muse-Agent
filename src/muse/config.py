@@ -1,0 +1,319 @@
+"""统一配置入口。
+
+两层来源：
+- config/muse.yaml：非敏感的行为/部署配置（模型名、地址、超时、检索参数、路径），可提交版本库
+- .env / 环境变量：只放密钥（LLM_API_KEY、RAG_EMBEDDING_API_KEY、RAG_RERANK_API_KEY）
+  以及 YAML 项的临时覆盖（可选，见 ENV_OVERRIDES）
+
+插件（plugins/）自带配置：base_url、endpoint、超时等放各自 plugin.yaml 的 settings；
+密钥变量名放 api_key_env，密钥本身放 .env 或部署环境变量。
+
+模块级常量由 YAML 解析后导出，模块代码继续 `from muse.config import RAG_TOP_N` 不变。
+测试/脚本可用 reload_config(yaml_path=...) 在临时目录里生成一份配置后重载常量。
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
+DEFAULT_CONFIG_FILE = PROJECT_ROOT / "config" / "muse.yaml"
+
+
+def env(name: str, default: str = "") -> str:
+    return os.getenv(name, default=default)
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class LLMConfig(_Section):
+    base_url: str
+    model: str
+    timeout_seconds: float = Field(gt=0)
+
+
+class AgentConfig(_Section):
+    max_tokens: int = Field(gt=0)
+    max_run_seconds: int = Field(gt=0)
+    max_steps: int = Field(gt=0)
+    max_turns: int = Field(gt=0)
+    max_tool_chars: int = Field(gt=0)
+    max_retries: int = Field(ge=0)
+    tool_timeout_seconds: float = Field(gt=0)
+    compress_input_chars: int = Field(gt=0)
+
+
+class PluginsConfig(_Section):
+    """插件发现与开关。dirs 相对项目根目录或绝对路径。"""
+
+    enabled: bool = True
+    dirs: list[str] = Field(default_factory=lambda: ["plugins"])
+
+
+class OllamaConfig(_Section):
+    url: str
+    model: str
+
+
+class EmbeddingConfig(_Section):
+    provider: str
+    base_url: str
+    model: str
+    http_timeout_seconds: float = Field(gt=0)
+    ollama: OllamaConfig
+
+
+class RerankConfig(_Section):
+    provider: str
+    base_url: str
+    model: str
+    local_model: str
+
+
+class RagConfig(_Section):
+    chroma_dir: str
+    default_collection: str
+    candidate_k: int = Field(gt=0)
+    top_n: int = Field(gt=0)
+    rrf_k: int = Field(ge=0)
+    chunk_size: int = Field(gt=0)
+    chunk_overlap: int = Field(ge=0)
+    embedding_batch_size: int = Field(gt=0)
+    # 相关性拒答阈值，只用于 rerank 成功后的 0~1 精排分数；0 表示关闭阈值
+    min_score: float = Field(default=0.0, ge=0.0, le=1.0)
+    # 严格知识库模式：事实知识问题只允许依据检索片段作答，检索不到时不补充库外常识
+    strict_knowledge_only: bool = False
+    embedding: EmbeddingConfig
+    rerank: RerankConfig
+
+
+class EvalConfig(_Section):
+    """评测相关配置：LLM 裁判的模型、超时与并发。留空 judge_model 时退回 llm.model。"""
+
+    judge_model: str = ""
+    judge_timeout_seconds: float = Field(default=120.0, gt=0)
+    judge_workers: int = Field(default=4, gt=0)
+
+
+class MemoryConfig(_Section):
+    """长期记忆召回参数。use_vectors=false 时只用 FTS5/BM25。"""
+
+    top_k: int = Field(default=8, gt=0)
+    use_vectors: bool = False
+
+
+class PathsConfig(_Section):
+    data_dir: str
+    workspace: str
+
+
+class MuseConfig(_Section):
+    llm: LLMConfig
+    agent: AgentConfig
+    plugins: PluginsConfig = Field(default_factory=PluginsConfig)
+    rag: RagConfig
+    eval: EvalConfig = Field(default_factory=EvalConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    paths: PathsConfig
+
+
+# 环境变量覆盖：高优先级的临时/部署覆盖，键名沿用旧常量名。
+# 例如 `RAG_TOP_N=5 python -m muse.rag.ingest ...`
+ENV_OVERRIDES: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("llm", "base_url"): ("LLM_BASE_URL",),
+    ("llm", "model"): ("LLM_MODEL",),
+    ("llm", "timeout_seconds"): ("LLM_TIMEOUT",),
+    ("agent", "max_tokens"): ("MAX_TOKENS",),
+    ("agent", "max_run_seconds"): ("MAX_RUN_SECONDS",),
+    ("agent", "max_steps"): ("MAX_STEPS",),
+    ("agent", "max_turns"): ("MAX_TURNS",),
+    ("agent", "max_tool_chars"): ("MAX_TOOL_CHARS",),
+    ("agent", "max_retries"): ("MAX_RETRIES",),
+    ("agent", "tool_timeout_seconds"): ("TOOL_TIMEOUT",),
+    ("agent", "compress_input_chars"): ("COMPRESS_INPUT_CHARS",),
+    ("rag", "chroma_dir"): ("RAG_CHROMA_DIR",),
+    ("rag", "default_collection"): ("RAG_COLLECTION",),
+    ("rag", "candidate_k"): ("RAG_CANDIDATE_K",),
+    ("rag", "top_n"): ("RAG_TOP_N",),
+    ("rag", "rrf_k"): ("RAG_RRF_K",),
+    ("rag", "chunk_size"): ("RAG_CHUNK_SIZE",),
+    ("rag", "chunk_overlap"): ("RAG_CHUNK_OVERLAP",),
+    ("rag", "embedding_batch_size"): ("RAG_EMBEDDING_BATCH_SIZE",),
+    ("rag", "min_score"): ("RAG_MIN_SCORE",),
+    ("rag", "strict_knowledge_only"): ("RAG_STRICT_KNOWLEDGE_ONLY",),
+    ("rag", "embedding", "provider"): ("RAG_EMBEDDING_PROVIDER",),
+    ("rag", "embedding", "base_url"): ("RAG_EMBEDDING_BASE_URL",),
+    ("rag", "embedding", "model"): ("RAG_EMBEDDING_MODEL",),
+    ("rag", "embedding", "http_timeout_seconds"): ("RAG_HTTP_TIMEOUT",),
+    ("rag", "embedding", "ollama", "url"): ("RAG_OLLAMA_URL",),
+    ("rag", "embedding", "ollama", "model"): ("RAG_OLLAMA_MODEL",),
+    ("rag", "rerank", "provider"): ("RAG_RERANK_PROVIDER",),
+    ("rag", "rerank", "base_url"): ("RAG_RERANK_BASE_URL",),
+    ("rag", "rerank", "model"): ("RAG_RERANK_MODEL",),
+    ("rag", "rerank", "local_model"): ("RAG_RERANK_LOCAL_MODEL",),
+    ("eval", "judge_model"): ("EVAL_JUDGE_MODEL",),
+    ("eval", "judge_timeout_seconds"): ("EVAL_JUDGE_TIMEOUT",),
+    ("eval", "judge_workers"): ("EVAL_JUDGE_WORKERS",),
+    ("memory", "top_k"): ("MEMORY_TOP_K",),
+    ("memory", "use_vectors"): ("MEMORY_USE_VECTORS",),
+    ("paths", "data_dir"): ("MUSE_DATA_DIR",),
+    ("paths", "workspace"): ("MUSE_WORKSPACE",),
+}
+
+
+def _apply_env_overrides(raw: dict[str, Any]) -> dict[str, Any]:
+    """把显式设置的环境变量写回原始配置字典（空字符串不算覆盖）。"""
+    for keys, env_names in ENV_OVERRIDES.items():
+        for env_name in env_names:
+            value = os.getenv(env_name)
+            if value is None or value == "":
+                continue
+            node: dict[str, Any] = raw
+            for key in keys[:-1]:
+                child = node.get(key)
+                if not isinstance(child, dict):
+                    child = {}
+                    node[key] = child
+                node = child
+            node[keys[-1]] = value
+            break
+    return raw
+
+
+def load_config(config_path: str | Path | None = None) -> MuseConfig:
+    """读取并校验 YAML；配置错误在启动时就报出来，而不是运行到一半才炸。"""
+    path = Path(config_path or os.getenv("MUSE_CONFIG") or DEFAULT_CONFIG_FILE)
+    if not path.is_file():
+        raise FileNotFoundError(f"找不到配置文件：{path}")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = _apply_env_overrides(raw)
+    try:
+        return MuseConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError(f"配置文件校验失败：{path}\n{exc}") from exc
+
+
+def _resolve(path: str) -> Path:
+    p = Path(path)
+    return p if p.is_absolute() else PROJECT_ROOT / p
+
+
+# 模块级导出常量：用注解显式声明，IDE / 静态检查（pyright 等）也能看到
+# `from muse.config import TOOL_TIMEOUT` 这类写法；真实值由 reload_config() 写入。
+CONFIG: MuseConfig
+LLM_BASE_URL: str
+LLM_API_KEY: str
+LLM_MODEL: str
+LLM_TIMEOUT: float
+MAX_TOKENS: int
+MAX_RUN_SECONDS: int
+MAX_STEPS: int
+MAX_TURNS: int
+MAX_TOOL_CHARS: int
+MAX_RETRIES: int
+TOOL_TIMEOUT: float
+COMPRESS_INPUT_CHARS: int
+RAG_CHROMA_DIR: Path
+RAG_COLLECTION: str
+RAG_CANDIDATE_K: int
+RAG_TOP_N: int
+RAG_RRF_K: int
+RAG_CHUNK_SIZE: int
+RAG_CHUNK_OVERLAP: int
+RAG_EMBEDDING_BATCH_SIZE: int
+RAG_MIN_SCORE: float
+RAG_STRICT_KNOWLEDGE_ONLY: bool
+RAG_HTTP_TIMEOUT: float
+RAG_EMBEDDING_PROVIDER: str
+RAG_EMBEDDING_BASE_URL: str
+RAG_EMBEDDING_API_KEY: str
+RAG_EMBEDDING_MODEL: str
+RAG_OLLAMA_URL: str
+RAG_OLLAMA_MODEL: str
+RAG_RERANK_PROVIDER: str
+RAG_RERANK_BASE_URL: str
+RAG_RERANK_API_KEY: str
+RAG_RERANK_MODEL: str
+RAG_RERANK_LOCAL_MODEL: str
+EVAL_JUDGE_MODEL: str
+EVAL_JUDGE_TIMEOUT: float
+EVAL_JUDGE_WORKERS: int
+MEMORY_TOP_K: int
+MEMORY_USE_VECTORS: bool
+DATA_DIR: Path
+WORKSPACE_DIR: Path
+
+
+def export(cfg: MuseConfig) -> dict[str, Any]:
+    """把嵌套配置拍平成原来的模块级常量名（向后兼容所有 import）。"""
+    data_dir = _resolve(cfg.paths.data_dir)
+    embedding = cfg.rag.embedding
+    rerank = cfg.rag.rerank
+    return {
+        # LLM / 密钥
+        "LLM_BASE_URL": cfg.llm.base_url,
+        "LLM_API_KEY": env("LLM_API_KEY"),
+        "LLM_MODEL": cfg.llm.model,
+        "LLM_TIMEOUT": cfg.llm.timeout_seconds,
+        # Agent
+        "MAX_TOKENS": cfg.agent.max_tokens,
+        "MAX_RUN_SECONDS": cfg.agent.max_run_seconds,
+        "MAX_STEPS": cfg.agent.max_steps,
+        "MAX_TURNS": cfg.agent.max_turns,
+        "MAX_TOOL_CHARS": cfg.agent.max_tool_chars,
+        "MAX_RETRIES": cfg.agent.max_retries,
+        "TOOL_TIMEOUT": cfg.agent.tool_timeout_seconds,
+        "COMPRESS_INPUT_CHARS": cfg.agent.compress_input_chars,
+        # RAG
+        "RAG_CHROMA_DIR": _resolve(cfg.rag.chroma_dir),
+        "RAG_COLLECTION": cfg.rag.default_collection,
+        "RAG_CANDIDATE_K": cfg.rag.candidate_k,
+        "RAG_TOP_N": cfg.rag.top_n,
+        "RAG_RRF_K": cfg.rag.rrf_k,
+        "RAG_CHUNK_SIZE": cfg.rag.chunk_size,
+        "RAG_CHUNK_OVERLAP": cfg.rag.chunk_overlap,
+        "RAG_EMBEDDING_BATCH_SIZE": cfg.rag.embedding_batch_size,
+        "RAG_MIN_SCORE": cfg.rag.min_score,
+        "RAG_STRICT_KNOWLEDGE_ONLY": cfg.rag.strict_knowledge_only,
+        "RAG_HTTP_TIMEOUT": embedding.http_timeout_seconds,
+        "RAG_EMBEDDING_PROVIDER": embedding.provider,
+        "RAG_EMBEDDING_BASE_URL": embedding.base_url,
+        "RAG_EMBEDDING_API_KEY": env("RAG_EMBEDDING_API_KEY"),
+        "RAG_EMBEDDING_MODEL": embedding.model,
+        "RAG_OLLAMA_URL": embedding.ollama.url,
+        "RAG_OLLAMA_MODEL": embedding.ollama.model,
+        "RAG_RERANK_PROVIDER": rerank.provider,
+        "RAG_RERANK_BASE_URL": rerank.base_url,
+        "RAG_RERANK_API_KEY": env("RAG_RERANK_API_KEY"),
+        "RAG_RERANK_MODEL": rerank.model,
+        "RAG_RERANK_LOCAL_MODEL": rerank.local_model,
+        # 评测
+        "EVAL_JUDGE_MODEL": cfg.eval.judge_model,
+        "EVAL_JUDGE_TIMEOUT": cfg.eval.judge_timeout_seconds,
+        "EVAL_JUDGE_WORKERS": cfg.eval.judge_workers,
+        # Memory
+        "MEMORY_TOP_K": cfg.memory.top_k,
+        "MEMORY_USE_VECTORS": cfg.memory.use_vectors,
+        # 路径
+        "DATA_DIR": data_dir,
+        "WORKSPACE_DIR": _resolve(cfg.paths.workspace),
+    }
+
+
+def reload_config(config_path: str | Path | None = None) -> MuseConfig:
+    """重新加载 YAML 并刷新本模块的模块级常量；返回配置对象。"""
+    cfg = load_config(config_path)
+    globals().update(export(cfg))
+    return cfg
+
+
+CONFIG = reload_config()

@@ -1,0 +1,15 @@
+# 天气插件清单：base_url、endpoint 等非敏感配置随插件走。
+# 密钥不写进 YAML：变量名由 settings.api_key_env 指定，值放 .env 或部署环境变量。
+id: weather
+name: 天气
+version: 0.1.0
+description: 查询城市实时天气与未来几天预报
+requires: []
+tools:
+  - get_weather
+settings:
+  base_url: https://api.vsaa.cn
+  endpoint: /api/weather/index.php
+  source: moji            # moji / baidu / zgtq / zytq / cytq
+  timeout_seconds: 5      # 必须小于 agent.tool_timeout_seconds
+  api_key_env: API_PROVIDER_KEY  # 可选；密钥放 .env（plugins/weather/.env 或项目根），不提交版本库

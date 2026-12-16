@@ -1,0 +1,21 @@
+# MCP 客户端插件：声明要接入哪些外部 stdio MCP server。
+# 密钥不写进 YAML：env 的值写 "${变量名}"，启动时从环境展开。
+# 变量可来自本插件目录的 .env（不进版本库）或进程环境；进程环境优先。
+id: mcp_client
+name: MCP 客户端
+version: 0.3.0
+description: 连接外部 stdio MCP server，把对方提供的工具桥接进 Agent
+requires: []
+tools: []
+allow_empty_tools: true   # servers 为空或全部连不上时也允许加载
+settings:
+  timeout_seconds: 9      # 单个 server 的默认超时（应小于 agent.tool_timeout_seconds）
+  servers: []
+  # 示例：
+  # - name: fs                    # 命名空间前缀，工具注册成 fs__<工具名>
+  #   command: ["npx.cmd", "-y", "@modelcontextprotocol/server-filesystem", "data/workspace"]
+  #   env:
+  #     API_TOKEN: "${HOST_API_TOKEN}"
+  #   cwd: data/workspace         # 可选，相对路径基于项目根目录
+  #   timeout_seconds: 9          # 可选，覆盖插件级默认值
+  #   enabled: true               # 可选
