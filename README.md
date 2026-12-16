@@ -14,12 +14,13 @@
 
 | 能力 | 结果 |
 | --- | --- |
-| Agent 任务可靠性 | **pass^3 24/24**（24 条任务 × 3 轮，每条任务独立工作区） |
-| RAG 严格模式 | 正样本 **20/20**、负样本拒答 **10/10**、top-1 命中 19/20 |
-| 记忆召回 | Recall@8 **100%**、MRR **0.92**（47 条记忆 / 21 条查询） |
+| Agent 任务（24 条 × 3 轮，自建） | **pass^3 24/24**，平均 2.65 步 / 6282 token |
+| RAG 严格模式（30 条固定集） | 正样本 **20/20**、负样本拒答 **10/10**、top-1 命中 19/20 |
+| RAGAS（judge = qwen4-max） | Faithfulness **0.93** / Context Precision 0.96 / Context Recall 1.00 |
+| 记忆召回（47 条 / 21 查询，构造集） | Recall@8 **100%**、MRR **0.92** |
 | 单元测试 | **161 passed** |
 
-数字来自 `reports/` 下的评测报告（不入库），复现命令见「评测」小节。
+数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库）。全部评测集为自建，没有 held-out 划分——证明的是管线正确与链路稳定，不代表通用能力。
 
 ## 它做了什么
 
@@ -166,7 +167,7 @@ uv run python -m muse.eval.rag --answers --strict --judge
 <details>
 <summary>裁判与指标口径说明</summary>
 
-裁判模型走 `config/muse.yaml` 的 `eval.judge_model`（当前 `deepseek-v4-pro`，留空则用 `llm.model`；`EVAL_JUDGE_MODEL` 可临时覆盖），超时 `eval.judge_timeout_seconds`、并发 `eval.judge_workers` 也在配置里；命令行 `--judge-model` / `--judge-workers` 可单次覆盖。只走标准 OpenAI 兼容接口（`llm_factory(..., max_tokens=4096)`），不做模型专属适配；换裁判只改配置。这是官方 ragas 的 LLM 裁判，不是人工金标；每条明细落在报告 `sections.answers.rows[*].quality`（官方 collections 指标只给分数/理由文本），可抽查。单条失败只记 `error` 不会让整个评测崩。官方 `answer_correctness` 对"短参考答案 + 详细信息更多的正确回答"会扣分（多出的正确细节被算 FP），只作质量参考，**不参与通过/不通过的二元判定**；通过与否由确定性规则 `answer_ok` 决定，裁判仅用于 `context_recall` 归因和 `judge_failed` 标记（见 `src/muse/eval/diagnose.py`）。
+裁判模型走 `config/muse.yaml` 的 `eval.judge_model`（当前 `deepseek-v4-pro`，留空则用 `llm.model`；`EVAL_JUDGE_MODEL` 可临时覆盖），超时 `eval.judge_timeout_seconds`、并发 `eval.judge_workers` 也在配置里；命令行 `--judge-model` / `--judge-workers` 可单次覆盖。**换裁判后分数不可比**——本文表格里的 0.93 / 0.96 / 1.00 出自 `qwen4-max` 那一轮，换模型只能看同一裁判下的趋势。只走标准 OpenAI 兼容接口（`llm_factory(..., max_tokens=4096)`），不做模型专属适配；换裁判只改配置。这是官方 ragas 的 LLM 裁判，不是人工金标；每条明细落在报告 `sections.answers.rows[*].quality`（官方 collections 指标只给分数/理由文本），可抽查。单条失败只记 `error` 不会让整个评测崩。官方 `answer_correctness` 对"短参考答案 + 详细信息更多的正确回答"会扣分（多出的正确细节被算 FP），只作质量参考，**不参与通过/不通过的二元判定**；通过与否由确定性规则 `answer_ok` 决定，裁判仅用于 `context_recall` 归因和 `judge_failed` 标记（见 `src/muse/eval/diagnose.py`）。
 
 </details>
 
