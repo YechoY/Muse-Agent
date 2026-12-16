@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+
+# 测试 / 工具缓存
+.pytest_cache/
+.pytest-tmp/
+.tmp/
+.uv-cache/
+pytest-cache-files-*/
+tests/_ptmp/
+tests/_tmp/
+tests/_tmp_eval/
+.jieba.cache
+jieba.cache
+# 测试跑出来掉在仓库根目录的临时文件（8 位随机名 / tmp 前缀）
+/tmp*
+/????????
+
+# 本地学习 / 面试笔记（个人材料，不入库）
+docs/review/
+
+# 本地环境（不入库）
+.venv/
+venv/
+.idea/
+.vscode/
+*.iml
+
+# 密钥（只提交 .env.example 模板）
+.env
+.env.*
+!.env.example
+!**/.env.example
+plugins/**/.env
+
+# 运行时数据（可再生 / 含个人隐私）
+data/memory/
+data/sessions/
+data/traces/
+data/workspace/
+data/rag/chroma/
+data/_test_tmp/
+data/.test-tmp/
+data/eval_workspace/
+data/cache/
+
+# 评测报告（每次运行生成，训练集 data/eval/*.json 的固定文件除外）
+reports/
+
+# 系统
+.DS_Store
+Thumbs.db

@@ -1,0 +1,81 @@
+# Muse 主配置：非敏感、可提交版本库。
+#
+# 约定：
+# - 密钥只放 .env（LLM_API_KEY / RAG_EMBEDDING_API_KEY / RAG_RERANK_API_KEY）
+# - 行为与部署配置放在本文件（模型名、地址、超时、检索参数、路径）
+# - 环境变量可覆盖对应项（见 src/muse/config.py 的 ENV_OVERRIDES）；
+#   MUSE_CONFIG 可以指向另一份 YAML
+
+llm:
+  base_url: https://api.deepseek.com
+  model: deepseek-flash
+  timeout_seconds: 30
+
+agent:
+  max_tokens: 20000        # 单次任务的 token 预算（输入+输出）
+  max_run_seconds: 120     # 单次任务的全局超时
+  max_steps: 5             # 一次任务最多几轮模型调用
+  max_turns: 8             # 上下文保留最近几轮对话
+  max_tool_chars: 2000     # 单条工具结果最多保留多少字符
+  max_retries: 2           # 模型调用失败后最多重试几次
+  tool_timeout_seconds: 10 # 单个工具最多执行多少秒
+  compress_input_chars: 6000  # 送去压缩的历史最多多少字符
+
+# 插件系统：扫描 plugins/ 下每个带 plugin.yaml 的子目录并加载；
+# 单个插件失败只记录 error，不影响 Agent 启动。
+# 插件的 base_url、endpoint、超时等配置写在各自插件目录的 plugin.yaml 里；
+# 密钥不进 YAML，变量名由插件的 settings.api_key_env 指定。
+plugins:
+  enabled: true
+  dirs:
+    - plugins
+
+rag:
+  chroma_dir: data/rag/chroma        # 相对项目根目录或绝对路径
+  default_collection: sanguo        # 默认知识库；新建/切换用 --collection 或 rag_search(collection=...)
+  candidate_k: 20
+  top_n: 3
+  # 相关性拒答阈值：精排分数(0~1)低于它的片段会被丢弃，全部丢弃即拒答。
+  # 只在 rerank 成功时生效（rerank 失败退回的 RRF 分数不可比，不做阈值判断）。0 表示关闭。
+  min_score: 0.6
+  # 严格知识库模式：事实知识类问题只依据检索片段回答；检索不到时只拒答，
+  # 不补充“按常识/据我所知”的库外内容（评测时可开 RAG_STRICT_KNOWLEDGE_ONLY=1）
+  strict_knowledge_only: false
+  rrf_k: 60
+  chunk_size: 500
+  chunk_overlap: 50
+  embedding_batch_size: 10
+  embedding:
+    provider: cloud       # cloud | ollama
+    # 公有云默认地址；私有部署/专属 workspace 的 endpoint 用 RAG_EMBEDDING_BASE_URL 覆盖
+    base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+    model: qwen3.7-text-embedding-flash
+    http_timeout_seconds: 30
+    ollama:
+      url: http://127.0.0.1:11434
+      model: qwen3-embedding:0.6b
+  rerank:
+    provider: cloud       # cloud | local
+    # 同上：可用 RAG_RERANK_BASE_URL 覆盖
+    base_url: https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank
+    model: qwen3.7-text-rerank
+    local_model: BAAI/bge-reranker-v2-m3
+
+eval:
+  judge_model: deepseek-v4-pro  # 官方 ragas 裁判模型；留空则用 llm.model
+  # 裁判必须与 llm.base_url 同一家供应商（src/muse/llm.py 只有一个 client）：
+  # base_url 切到 DeepSeek 官方后，裁判只能填 deepseek-flash / deepseek-v4-pro。
+  # 换回百炼时，这一项要跟着改回可用的模型名（如 qwen4-max）。
+  # 换裁判时 eval.judge_model 或 EVAL_JUDGE_MODEL 改一下即可
+  # 裁判一次要读问题+多个片段+参考要点并输出 JSON，默认 llm.model 响应慢会超时，
+  # 评测时单独配置一个快且稳定的模型（可用 EVAL_JUDGE_MODEL 临时覆盖）
+  judge_timeout_seconds: 120  # 一次裁判调用超时；超时/网络抖动会重试一次
+  judge_workers: 3            # 裁判并发数（同时评测的样本数；太高容易触发上游限流超时）
+
+memory:
+  top_k: 8                # 每轮按当前输入按需召回的条数（不含常驻 profile）
+  use_vectors: false      # 开启后与 FTS5 用 RRF 融合；需先跑 `python -m muse.memory.vectors index`
+
+paths:
+  data_dir: data
+  workspace: data/workspace

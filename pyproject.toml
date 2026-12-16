@@ -1,0 +1,65 @@
+[project]
+name = "muse"
+version = "0.1.0"
+description = "A small personal AI agent runtime: tool calling, plugins, memory, hybrid RAG and evaluation."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "YechoY" }]
+keywords = ["ai-agent", "agent-runtime", "rag", "memory", "mcp", "llm", "evaluation", "python"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+requires-python = ">=3.13"
+dependencies = [
+    "chromadb>=1.5.9",
+    "python-dotenv>=1.0",
+    "jieba>=0.42.1",
+    "numpy>=2.5.5",
+    "openai>=3.65.0",
+    "pydantic>=2.0",
+    "pyyaml>=6.0",
+    "rank-bm25>=0.2.2",
+    "rich>=13.0",
+]
+
+[project.scripts]
+muse = "muse.app.cli:main"
+muse-ingest = "muse.rag.ingest:main"
+muse-plugins = "muse.app.plugins_cli:main"
+muse-eval-rag = "muse.eval.rag:main"
+muse-eval-memory = "muse.eval.memory:main"
+muse-memory-index = "muse.memory.vectors:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+# 评测可选依赖：`uv sync --group eval` 后可用 `--judge`（官方 ragas 指标）。
+# 日常运行不依赖它，默认不安装，避免把 langchain 等重依赖带进核心运行时。
+eval = [
+    "ragas>=0.4.4",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "tests"]
+testpaths = ["tests"]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true
