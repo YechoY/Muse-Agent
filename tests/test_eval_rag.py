@@ -209,7 +209,9 @@ def test_main_strict_flag_sets_config_and_is_recorded(monkeypatch):
 
     monkeypatch.setattr(eval_rag, "answers_eval", fake_answers)
     monkeypatch.setattr(eval_rag, "DEFAULT_OUT_DIR", out_dir)
-    dataset_path = out_dir / "rag_fixture.json"
+    # 不要把 fixture 放在 rag_*.json 命名空间里：目录遍历顺序在 Linux 上
+    # 可能先枚举到输入 fixture，而不是 main() 刚写出的评测报告。
+    dataset_path = out_dir / "fixture_input.json"
     dataset_path.write_text(json.dumps({
         "name": "fixture",
         "collection": "fixture",
@@ -223,7 +225,9 @@ def test_main_strict_flag_sets_config_and_is_recorded(monkeypatch):
     try:
         eval_rag.main(["--answers", "--strict", "--dataset", str(dataset_path)])
         assert seen == [True]
-        report = json.loads(next(out_dir.glob("rag_*.json")).read_text(encoding="utf-8"))
+        reports = [p for p in out_dir.glob("rag_*.json") if p != dataset_path]
+        assert len(reports) == 1, reports
+        report = json.loads(reports[0].read_text(encoding="utf-8"))
         assert report["strict_knowledge_only"] is True
     finally:
         shutil.rmtree(out_dir, ignore_errors=True)
