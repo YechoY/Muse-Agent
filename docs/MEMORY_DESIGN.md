@@ -200,7 +200,7 @@ v3 新增的确定性回归在 `tests/test_memory_v3.py`（及既有 `tests/test
 - `src/muse/memory/jobs.py`：SQLite 确定性 job 队列原语 `enqueue/get/list/claim_due/finish/fail`，租约、重试次数与退避入库；`EpisodeRecorder.seal_episode` 只入队不执行，供后续 worker 使用；不依赖每天打开应用。
 - `src/muse/app/cli.py`：会话启动/恢复时捕获 Episode，每轮记录用户输入与 agent 新增消息，退出或中断时封存入队。捕获失败不阻断对话。
 - `tests/test_memory_v4.py`（17 条）：只追加/幂等、证据必须原文可核对与 scope 隔离、去重与权威取代、争议与确认解决、纠正新版本、遗忘/TTL 失效传播（含 `disputed` 可遗忘/到期）、job 租约/重试与过期回收/fencing、跨 scope 去重与并发 claim、重复槽位冲突、同内容纠正解除争议、权威来源必须来自 user 消息、insight 的 `derived_from` 必须 active、appraisal/insight 边界。全量 **237 passed**。
-- 仍待实现：LLM 抽取/反思/程序候选、异步 worker 的实际执行与启动恢复、按类型召回与渐进披露、关系/自我投影、affect 标注、六变量激活排序与行为留出评测。相关设计与评估见 [MEMORY_V4_PROPOSAL.md](MEMORY_V4_PROPOSAL.md)。
+- 仍待实现：LLM 抽取/反思/程序候选、异步 worker 的实际执行与启动恢复、按类型召回与渐进披露、关系/自我投影、affect 标注、六变量激活排序与行为留出评测。
 
 ## 9. 当前状态与已知限制
 

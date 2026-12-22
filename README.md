@@ -25,7 +25,7 @@
 | 记忆回流最小纵切（11 项确定性检查） | **11/11**；重启召回 / 纠正取代 / 导出 / 快照回滚 / 遗忘 / 记忆→主动跟进幂等 |
 | 单元测试 | **237 passed** |
 
-数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库）。全部评测集为自建；RAG 新 30 条是首跑前拟题、未参与调参的留出集，其余没有 held-out 划分；没有第三方复核，证明的是管线行为，不代表通用能力。检索消融里 RRF 混合反而低于纯向量（31/40 vs 35/40），这个反例如实保留在文档里。SAG2-inspired 扩展只是用 rerank 分代理 decision model 的简化复刻，不是官方 SAG2/Jev，在留出集没有超过同轮稀疏基线，也未超过默认混合链，因此没有接入默认检索。
+数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库），评测数据与语料在 `data/`（不入库，需本地准备）。全部评测集为自建；RAG 新 30 条是首跑前拟题、未参与调参的留出集，其余没有 held-out 划分；没有第三方复核，证明的是管线行为，不代表通用能力。检索消融里 RRF 混合反而低于纯向量（31/40 vs 35/40），这个反例如实保留在文档里。SAG2-inspired 扩展只是用 rerank 分代理 decision model 的简化复刻，不是官方 SAG2/Jev，在留出集没有超过同轮稀疏基线，也未超过默认混合链，因此没有接入默认检索。
 
 ## 它做了什么
 
@@ -59,6 +59,8 @@ uv run python main.py
 ```
 
 不想装包时也可以用 `$env:PYTHONPATH="src"` 后运行 `python main.py`。
+
+`data/` 与 `reports/` 不入版本库：本地评测集、语料与运行态数据留在本机，克隆后需要自行准备，不影响确定性单测。
 
 运行中可以直接输入一行新消息再回车：它会显示 `↳ 收到补充（会在当前任务中继续处理）`，在下一个安全边界与当前任务合并。`exit` / `quit` 退出；`Ctrl+C` 中断当前运行并保存已有对话（目前不会在中断后自动恢复未完成任务；也还不支持 ESC 取消）。
 
@@ -227,7 +229,7 @@ uv run python -m muse.eval.run
 工作区默认落在 `data/eval_workspace`（`muse.eval` 包在导入配置前设好），不会碰 `data/workspace` 里的真实文件；要换目录用 `MUSE_WORKSPACE` 覆盖。**每条任务开跑前会切到一个全新空目录**（`data/eval_workspace/MMDD-HHMMSS-NNN/`），上一条任务的文件不可能残留；跑完可以随手删，不影响复现——报告里记的是判定结果，不是工作区路径。
 
 
-报告写入 `reports/`（不入库），历史报告在 `reports/legacy/`。每跑完一条任务就落一次盘，中途崩了也留下跑过的证据；整轮结束后会在 `reports/SUMMARY.md` 顶部插一段可读摘要（时间、模型、pass^k、逐条结果），不用再手工 tee 日志。评测集在 `data/eval/rag_sanguo.json`。
+报告写入 `reports/`（不入库），历史报告在 `reports/legacy/`。每跑完一条任务就落一次盘，中途崩了也留下跑过的证据；整轮结束后会在 `reports/SUMMARY.md` 顶部插一段可读摘要（时间、模型、pass^k、逐条结果），不用再手工 tee 日志。本地评测集在 `data/eval/rag_sanguo.json`（`data/` 不入库）。
 端到端模式下，开放对话类问题（知识库外的）可能被模型直接作答而非拒答，这是"个人助手 vs 严格客服"的模式边界，见「已知限制」。
 严格模式由 `rag.strict_knowledge_only` 开关控制（YAML 默认 `false`，环境变量 `RAG_STRICT_KNOWLEDGE_ONLY=true` 可覆盖，`--strict` 等价于当次强制打开），报告顶层记录 `strict_knowledge_only` 字段。
 
@@ -337,7 +339,7 @@ python -m muse.memory.portable snapshot restore <快照.json> --yes
 
 - 事实提取目前由模型在对话中主动调 `remember` 完成；从对话自动抽取候选、LLM 语义矛盾检测是预留方向，尚未接入每轮对话；`memory_consolidate` 是确定性的到期结算/体检，不是 LLM 总结
 - 衰减/冷热排序、知识图谱、时间线问答、跨设备同步没有做，理由见设计文档；v3 不迁移 v2 旧库
-- 目前落地的是 v4 的第一批（Episode 原文、可核对证据、争议/纠正、失效传播、作业队列；另含导出/快照/跟进纵切）；自动抽取 worker、关系/自我投影、程序记忆与按类型召回仍是 [docs/MEMORY_V4_PROPOSAL.md](docs/MEMORY_V4_PROPOSAL.md) 的方案，尚未实现
+- 目前落地的是 v4 的第一批（Episode 原文、可核对证据、争议/纠正、失效传播、作业队列；另含导出/快照/跟进纵切）；自动抽取 worker、关系/自我投影、程序记忆与按类型召回尚未实现
 - 记忆评测里的 47 条 / 21 查询是手工构造集，只证明管线行为；v3 的新增行为由 `tests/test_memory_v3.py` 覆盖
 
 ## 已知限制

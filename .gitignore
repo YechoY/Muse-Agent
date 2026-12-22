@@ -24,6 +24,12 @@ jieba.cache
 # 本地学习 / 面试笔记（个人材料，不入库）
 docs/review/
 
+# 设计草稿、调研与第三方参考（不作为已实现功能的文档入库）
+docs/MEMORY_V4_PROPOSAL.md
+docs/TREND_RESEARCH_2026-12.md
+docs/references/
+docs/data/
+
 # 本地环境（不入库）
 .venv/
 venv/
@@ -39,17 +45,9 @@ venv/
 plugins/**/.env
 
 # 运行时数据（可再生 / 含个人隐私）
-data/memory/
-data/sessions/
-data/traces/
-data/workspace/
-data/rag/chroma/
-data/_test_tmp/
-data/.test-tmp/
-data/eval_workspace/
-data/cache/
+data
 
-# 评测报告（每次运行生成，训练集 data/eval/*.json 的固定文件除外）
+# 评测报告（每次运行生成，不入库）
 reports/
 
 # 系统
