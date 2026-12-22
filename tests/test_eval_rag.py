@@ -65,6 +65,10 @@ def test_answer_ok_negative_refusal():
 
 
 def test_answer_keywords_any_and_reference_load():
+    import json
+    from pathlib import Path
+    import shutil
+
     case = eval_rag.RagCase(
         id="p19", question="用什么灯", answerable=True,
         answer_keywords=["灯"], answer_keywords_any=["七星灯", "七盏大灯", "本命灯"],
@@ -73,9 +77,30 @@ def test_answer_keywords_any_and_reference_load():
     assert eval_rag.answer_ok(case, "诸葛亮设坛祈禳本命灯 [片段1]。")["ok"] is True
     assert eval_rag.answer_ok(case, "用的是七星灯 [片段1]。")["ok"] is True
     assert eval_rag.answer_ok(case, "用的是蜡烛 [片段1]。")["ok"] is False
-    dataset = eval_rag.load_dataset()
+
+    # 评测语料 data/ 不随仓库分发，此单测自建最小数据集验证可选字段的加载
+    tmp_dir = Path(__file__).resolve().parent / "_tmp_eval"
+    dataset_path = tmp_dir / "rag_reference.json"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir()
+    dataset_path.write_text(json.dumps({
+        "name": "fixture",
+        "collection": "fixture",
+        "cases": [{
+            "id": "p19",
+            "question": "用什么灯",
+            "answerable": True,
+            "answer_keywords": ["灯"],
+            "answer_keywords_any": ["七星灯", "七盏大灯", "本命灯"],
+            "reference_answer": "七星灯",
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
+    try:
+        dataset = eval_rag.load_dataset(dataset_path)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     assert any(c.reference_answer for c in dataset["cases"])
-    assert dataset["cases"][18].answer_keywords_any
+    assert dataset["cases"][0].answer_keywords_any == ["七星灯", "七盏大灯", "本命灯"]
 
 
 def test_retrieval_eval_summary(monkeypatch):
@@ -184,8 +209,19 @@ def test_main_strict_flag_sets_config_and_is_recorded(monkeypatch):
 
     monkeypatch.setattr(eval_rag, "answers_eval", fake_answers)
     monkeypatch.setattr(eval_rag, "DEFAULT_OUT_DIR", out_dir)
+    dataset_path = out_dir / "rag_fixture.json"
+    dataset_path.write_text(json.dumps({
+        "name": "fixture",
+        "collection": "fixture",
+        "cases": [{
+            "id": "x",
+            "question": "test",
+            "answerable": True,
+            "answer_keywords": ["test"],
+        }],
+    }, ensure_ascii=False), encoding="utf-8")
     try:
-        eval_rag.main(["--answers", "--strict"])
+        eval_rag.main(["--answers", "--strict", "--dataset", str(dataset_path)])
         assert seen == [True]
         report = json.loads(next(out_dir.glob("rag_*.json")).read_text(encoding="utf-8"))
         assert report["strict_knowledge_only"] is True

@@ -7,6 +7,9 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # 单测全部使用伪造模型，不访问外部服务；仅满足 OpenAI 客户端初始化时的非空校验
+      LLM_API_KEY: ci-placeholder-not-a-secret
     steps:
       - uses: actions/checkout@v4
 
