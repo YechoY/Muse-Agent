@@ -345,12 +345,17 @@ def test_tool_remember_recall_update_forget(store, monkeypatch):
 def test_tool_schema_generation_has_new_fields():
     from muse.tools import memory as tools_mem
 
-    for name in ["remember", "memory_recall", "memory_list", "memory_update", "memory_forget"]:
+    for name in [
+        "remember", "memory_recall", "memory_list", "memory_update", "memory_forget",
+        "memory_get", "memory_reflect", "memory_consolidate",
+    ]:
         assert callable(getattr(tools_mem, name))
     from muse.core.tool import get_specs
 
     specs = {s["function"]["name"]: s["function"] for s in get_specs()}
-    assert set(specs["remember"]["parameters"]["properties"]) == {"content", "category", "subject", "importance"}
+    assert set(specs["remember"]["parameters"]["properties"]) == {
+        "content", "category", "subject", "importance", "confidence", "evidence", "ttl_days",
+    }
     assert specs["remember"]["parameters"]["required"] == ["content"]
     assert "id" in specs["memory_update"]["parameters"]["required"]
 

@@ -34,7 +34,12 @@ muse-ingest = "muse.rag.ingest:main"
 muse-plugins = "muse.app.plugins_cli:main"
 muse-eval-rag = "muse.eval.rag:main"
 muse-eval-memory = "muse.eval.memory:main"
+muse-eval-reliability = "muse.eval.reliability:main"
+muse-eval-proactive = "muse.eval.proactive:main"
+muse-eval-memory-loop = "muse.eval.memory_loop:main"
+muse-proactive = "muse.app.proactive_cli:main"
 muse-memory-index = "muse.memory.vectors:main"
+muse-memory = "muse.memory.portable:main"
 
 [dependency-groups]
 dev = [

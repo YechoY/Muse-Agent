@@ -1,8 +1,8 @@
 """记忆存储：SQLite 单文件实现（WAL + 外键 + FTS5）。
 
-表结构（加表不推翻，详见 docs/MEMORY_DESIGN.md）：
-- memory_items       当前记忆（主表）
-- memory_history     不可变变更历史（审计 / 追溯）
+表结构（详见 docs/MEMORY_DESIGN.md）：
+- memory_items       当前记忆（主表；evidence / expires_at / access_count 是一等字段）
+- memory_history     不可变变更历史（审计 / 追溯 / 冲突与遗忘依据）
 - memory_embeddings  可选向量索引（默认不启用，启用后按 model 隔离）
 - memory_fts         供 FTS5 检索的倒排索引（由 memory_items.keywords 维护）
 
@@ -25,6 +25,7 @@ from typing import Any, Iterator
 
 from muse.config import DATA_DIR
 from muse.memory.models import MemoryItem, MemoryStore
+from muse.memory.v4_schema import V4_INDEX_SQL, V4_ITEM_COLUMNS, V4_TABLES_SQL
 
 MEMORY_FILE = Path(os.getenv("MUSE_MEMORY_FILE") or DATA_DIR / "memory" / "memory.db")
 
@@ -37,10 +38,11 @@ class SqliteMemoryStore(MemoryStore):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._tx_depth = 0
-        self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn = sqlite3.connect(str(self.path), check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=10000")
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -55,6 +57,9 @@ class SqliteMemoryStore(MemoryStore):
                     subject       TEXT,
                     importance    INTEGER NOT NULL,
                     confidence    REAL NOT NULL,
+                    evidence      TEXT NOT NULL DEFAULT '',
+                    expires_at    TEXT,
+                    access_count  INTEGER NOT NULL DEFAULT 0,
                     status        TEXT NOT NULL,
                     superseded_by TEXT,
                     source        TEXT NOT NULL,
@@ -65,6 +70,10 @@ class SqliteMemoryStore(MemoryStore):
                     meta          TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_items(scope, status);
+                CREATE INDEX IF NOT EXISTS idx_memory_subject
+                    ON memory_items(scope, subject, status);
+                CREATE INDEX IF NOT EXISTS idx_memory_expiry
+                    ON memory_items(scope, status, expires_at);
 
                 CREATE TABLE IF NOT EXISTS memory_history (
                     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,7 +114,40 @@ class SqliteMemoryStore(MemoryStore):
                 END;
                 """
             )
+            self._ensure_v4_columns()
+            self._conn.executescript(V4_INDEX_SQL + V4_TABLES_SQL)
+            self._ensure_v4_job_queue()
+            self._conn.execute("PRAGMA user_version=4")
             self._commit()
+
+    def _ensure_v4_columns(self) -> None:
+        """Additive migration for existing DBs; safe to call repeatedly."""
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(memory_items)").fetchall()
+        }
+        for name, ddl in V4_ITEM_COLUMNS.items():
+            if name not in existing:
+                self._conn.execute(f"ALTER TABLE memory_items ADD COLUMN {name} {ddl}")
+
+    def _ensure_v4_job_queue(self) -> None:
+        """Add lease fields and scope-aware dedupe to an existing job table."""
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(memory_jobs)").fetchall()
+        }
+        for name in ("lease_until", "claim_token"):
+            if name not in existing:
+                self._conn.execute(f"ALTER TABLE memory_jobs ADD COLUMN {name} TEXT")
+        index = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_jobs_dedupe'"
+        ).fetchone()
+        if index is not None and "scope" not in (index["sql"] or "").lower():
+            self._conn.execute("DROP INDEX idx_jobs_dedupe")
+            self._conn.execute(
+                """CREATE UNIQUE INDEX idx_jobs_dedupe
+                   ON memory_jobs(scope, dedupe_key) WHERE dedupe_key IS NOT NULL"""
+            )
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -114,15 +156,21 @@ class SqliteMemoryStore(MemoryStore):
             self._conn.close()
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        """事务块；嵌套调用使用 SAVEPOINT 语义，最外层统一提交/回滚"""
+    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+        """事务块；嵌套调用使用 SAVEPOINT 语义，最外层统一提交/回滚。
+
+        ``immediate=True`` is for read-modify-write queues (e.g. job claiming):
+        SQLite acquires the write lock before any SELECT, so two connections
+        cannot both observe the same pending row as claimable.  Nested calls
+        stay savepoints and inherit their outer transaction's mode.
+        """
         with self._lock:
             savepoint = f"memory_tx_{self._tx_depth}"
             if self._tx_depth > 0:
                 self._conn.execute(f"SAVEPOINT {savepoint}")
             else:
                 # 外层显式 BEGIN：否则内层 SAVEPOINT 的 RELEASE 会直接提交
-                self._conn.execute("BEGIN")
+                self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             self._tx_depth += 1
             try:
                 yield self._conn
@@ -179,6 +227,7 @@ class SqliteMemoryStore(MemoryStore):
         include_inactive: bool = False,
         scope: str | None = None,
         category: str | None = None,
+        kind: str | None = None,
     ) -> list[MemoryItem]:
         sql = "SELECT * FROM memory_items WHERE 1=1"
         params: list[Any] = []
@@ -190,6 +239,9 @@ class SqliteMemoryStore(MemoryStore):
         if category is not None:
             sql += " AND category = ?"
             params.append(category)
+        if kind is not None:
+            sql += " AND kind = ?"
+            params.append(kind)
         sql += " ORDER BY importance DESC, updated_at DESC"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
@@ -217,14 +269,19 @@ class SqliteMemoryStore(MemoryStore):
         with self._lock:
             self._conn.execute(
                 """INSERT INTO memory_items
-                   (id, scope, category, content, subject, importance, confidence, status,
-                    superseded_by, source, created_at, updated_at, last_used_at, keywords, meta)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, scope, category, content, subject, importance, confidence,
+                    evidence, expires_at, access_count, status, superseded_by, source,
+                    created_at, updated_at, last_used_at, keywords, meta,
+                    kind, subject_key, valid_from, valid_to, sensitivity)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     item.id, item.scope, item.category, item.content, item.subject,
-                    item.importance, item.confidence, item.status, item.superseded_by,
-                    item.source, item.created_at, item.updated_at, item.last_used_at,
+                    item.importance, item.confidence, item.evidence, item.expires_at,
+                    item.access_count, item.status, item.superseded_by, item.source,
+                    item.created_at, item.updated_at, item.last_used_at,
                     item.keywords, json.dumps(item.meta, ensure_ascii=False),
+                    item.kind, item.subject_key, item.valid_from, item.valid_to,
+                    item.sensitivity,
                 ),
             )
             self._commit()
@@ -232,16 +289,21 @@ class SqliteMemoryStore(MemoryStore):
     def replace(self, item: MemoryItem) -> None:
         with self._lock:
             cur = self._conn.execute(
-                """UPDATE memory_items SET
+               """UPDATE memory_items SET
                    scope = ?, category = ?, content = ?, subject = ?, importance = ?,
-                   confidence = ?, status = ?, superseded_by = ?, source = ?,
-                   updated_at = ?, last_used_at = ?, keywords = ?, meta = ?
+                   confidence = ?, evidence = ?, expires_at = ?, access_count = ?,
+                   status = ?, superseded_by = ?, source = ?,
+                   updated_at = ?, last_used_at = ?, keywords = ?, meta = ?,
+                   kind = ?, subject_key = ?, valid_from = ?, valid_to = ?, sensitivity = ?
                    WHERE id = ?""",
                 (
                     item.scope, item.category, item.content, item.subject, item.importance,
-                    item.confidence, item.status, item.superseded_by, item.source,
-                    item.updated_at, item.last_used_at, item.keywords,
-                    json.dumps(item.meta, ensure_ascii=False), item.id,
+                    item.confidence, item.evidence, item.expires_at, item.access_count,
+                    item.status, item.superseded_by, item.source, item.updated_at,
+                    item.last_used_at, item.keywords,
+                    json.dumps(item.meta, ensure_ascii=False),
+                    item.kind, item.subject_key, item.valid_from, item.valid_to,
+                    item.sensitivity, item.id,
                 ),
             )
             if cur.rowcount == 0:
@@ -357,7 +419,8 @@ class SqliteMemoryStore(MemoryStore):
         marks = ",".join("?" for _ in ids)
         with self._lock:
             self._conn.execute(
-                f"UPDATE memory_items SET last_used_at = ? WHERE id IN ({marks})",
+                f"UPDATE memory_items SET last_used_at = ?, access_count = access_count + 1 "
+                f"WHERE id IN ({marks})",
                 [when, *ids],
             )
             self._commit()

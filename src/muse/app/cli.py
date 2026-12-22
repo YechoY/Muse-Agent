@@ -28,6 +28,8 @@ from rich.markup import escape
 
 from muse.core.loop import run_agent
 from muse.core.session import load_session, save_session
+from muse.core.steering import SteeringInbox
+from muse.memory.episodes import EpisodeRecorder
 from muse.persona.muse import build_system_prompt
 
 REASONING_PREFIX_STYLE = "bold medium_purple1"
@@ -204,6 +206,17 @@ class ConsoleRenderer:
                         f"  [{META_STYLE}]({ms} ms)[/{META_STYLE}]"
                     )
 
+    def steer(self, text: str) -> None:
+        """用户在当前任务运行中补充了一条消息时的提示。"""
+        with self._lock:
+            self._flush_pending()
+            self._newline_if_needed()
+            self._mode = None
+            self.console.print(
+                f"  [bold bright_yellow]↳ 收到补充[/]  [bright_cyan]{escape(_preview(text, 160))}[/]"
+                f"  [{META_STYLE}]（会在当前任务中继续处理）[/]"
+            )
+
     def close(self) -> None:
         self._stop.set()
         thread = self._thread
@@ -226,6 +239,26 @@ class ConsoleRenderer:
             self.console.file.flush()
 
 
+def _start_stdin_reader(inbox: SteeringInbox) -> threading.Thread:
+    """后台逐行读取 stdin；主线程因此可以在 Agent 运行时也收到新消息。"""
+
+    def _read() -> None:
+        try:
+            while True:
+                line = sys.stdin.readline()
+                if line == "":
+                    break
+                inbox.put(line)
+        except Exception:
+            pass
+        finally:
+            inbox.close()
+
+    thread = threading.Thread(target=_read, name="muse-input", daemon=True)
+    thread.start()
+    return thread
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="muse", description="Muse personal agent")
     parser.add_argument("--hide-thinking", action="store_true", help="不显示模型的思考过程")
@@ -235,6 +268,9 @@ def main(argv: list[str] | None = None) -> None:
     state = load_session()
     history = [m for m in state["messages"] if m["role"] != "system"]
     summary: str = state["summary"]
+    recorder = EpisodeRecorder(scope="default")
+    open_episode = recorder.get_open_episode("default")
+    episode_id: str | None = open_episode.id if open_episode else None
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": ""}]
     messages += history
@@ -244,47 +280,101 @@ def main(argv: list[str] | None = None) -> None:
     # 显式忽略 NO_COLOR：有些终端/工具链会注入 NO_COLOR，导致整个界面退化成白色
     console = Console(highlight=False, no_color=False)
     console.print(f"[dim]Muse 已启动 · 载入 {len(history)} 条历史{escape(tip)} · 输入 [bold]exit[/]/[bold]quit[/] 退出[/]")
+    if sys.stdin.isatty():
+        console.print(f"[dim]运行中可以直接输入新消息，我会在当前任务里继续处理（不必等回答结束）。[/]")
 
-    while True:
-        console.print()
-        _print_input_rule(console)
-        try:
-            user = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            _print_input_rule(console)
-            break
-        _print_input_rule(console)
-        if user in {"exit", "quit"}:
-            break
-        if not user:
-            continue
+    inbox = SteeringInbox()
+    _start_stdin_reader(inbox)
+    quit_requested = threading.Event()
 
-        messages.append({"role": "user", "content": user})
-        # 记忆是动态的：每轮用户输入后重新召回，而不是启动时固化
-        messages[0] = {"role": "system", "content": build_system_prompt(user)}
+    def _drain_for_agent() -> list[str]:
+        """把队列交给 Agent 前，先截下退出指令。"""
+        accepted: list[str] = []
+        for raw in inbox.drain():
+            text = raw.strip()
+            if not text:
+                continue
+            if text.lower() in {"exit", "quit"}:
+                quit_requested.set()
+                continue
+            accepted.append(text)
+        return accepted
 
-        renderer = ConsoleRenderer(
-            show_reasoning=not args.hide_thinking,
-            console=console,
-            smooth=not args.no_smooth,
-        )
-        result = run_agent(
-            messages,
-            summary,
-            on_token=renderer.token,
-            on_reasoning=renderer.reasoning,
-            on_tool=renderer.tool,
-        )
-        renderer.close()
-        # 摘要必须由调用方接住。字符串不可变，run_agent 内部改的那份传不出来
-        summary = result.summary
-        if renderer.printed:
-            if result.reason != "final_answer" and result.reply:
+    try:
+        while True:
+            # 先把运行结束时已经到达的补充消息接进来，不把它误当成下一局。
+            user = (inbox.take_nowait() or "").strip()
+            if not user:
+                console.print()
+                _print_input_rule(console)
+                sys.stdout.write("> ")
+                sys.stdout.flush()
+                raw = inbox.get()
+                if raw is None:
+                    _print_input_rule(console)
+                    break
+                user = raw.strip()
+                _print_input_rule(console)
+            if user.lower() in {"exit", "quit"}:
+                break
+            if not user:
+                continue
+
+            if episode_id is None:
+                episode_id = recorder.ensure_open_episode("default").id
+            recorder.append_message(episode_id, "user", user)
+            messages.append({"role": "user", "content": user})
+            run_start = len(messages)
+            # 记忆是动态的：每轮用户输入后重新召回，而不是启动时固化
+            messages[0] = {"role": "system", "content": build_system_prompt(user)}
+
+            renderer = ConsoleRenderer(
+                show_reasoning=not args.hide_thinking,
+                console=console,
+                smooth=not args.no_smooth,
+            )
+            try:
+                result = run_agent(
+                    messages,
+                    summary,
+                    on_token=renderer.token,
+                    on_reasoning=renderer.reasoning,
+                    on_tool=renderer.tool,
+                    steering_inbox=_drain_for_agent,
+                    on_steer=renderer.steer,
+                )
+            except KeyboardInterrupt:
+                renderer.close()
+                renderer.say("已中断当前运行，保留了已进行的对话。")
+                summary = ""
+                if messages[run_start:]:
+                    recorder.record_messages(episode_id, messages[run_start:])
+                save_session(messages, summary)
+                break
+            renderer.close()
+            if messages[run_start:]:
+                recorder.record_messages(episode_id, messages[run_start:])
+            # 摘要必须由调用方接住。字符串不可变，run_agent 内部改的那份传不出来
+            summary = result.summary
+            if renderer.printed:
+                if result.reason != "final_answer" and result.reply:
+                    renderer.say(result.reply)
+            else:
                 renderer.say(result.reply)
-        else:
-            renderer.say(result.reply)
-        save_session(messages, summary)
+            save_session(messages, summary)
+            console.print()
+            if quit_requested.is_set():
+                break
+    except KeyboardInterrupt:
         console.print()
+        _print_input_rule(console)
+    finally:
+        inbox.close()
+        if episode_id is not None:
+            try:
+                recorder.seal_episode(episode_id)
+            except Exception:
+                pass
 
 
 if __name__ == '__main__':

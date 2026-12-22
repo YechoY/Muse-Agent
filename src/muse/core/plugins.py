@@ -99,10 +99,19 @@ class PluginContext:
     _warn: Callable[[str], None] = field(repr=False)
     _closers: list[Callable[[], None]] = field(default_factory=list, repr=False)
 
-    def register(self, func: ToolFunc | None = None, *, name: str | None = None, retry_safe: bool = True):
+    def register(
+        self,
+        func: ToolFunc | None = None,
+        *,
+        name: str | None = None,
+        retry_safe: bool = True,
+        capabilities: Any = None,
+    ):
         """注册一个工具函数：`@ctx.register` 或 `ctx.register(fn, name=...)`"""
         def _apply(fn: ToolFunc) -> ToolFunc:
-            self._register(fn, name=name, retry_safe=retry_safe)
+            self._register(
+                fn, name=name, retry_safe=retry_safe, capabilities=capabilities
+            )
             return fn
 
         return _apply if func is None else _apply(func)
@@ -119,12 +128,15 @@ class PluginContext:
         handler: ToolFunc,
         model: type[BaseModel],
         retry_safe: bool = False,
+        capabilities: Any = None,
     ) -> None:
         """注册一个 schema 不由函数签名推导的工具（例如 MCP server 提供的工具）。
 
         handler 收到的是已经过 model 校验的 kwargs；schema 原样进入 tools 列表。
         """
-        self._register_schema(name, description, parameters, handler, model, retry_safe)
+        self._register_schema(
+            name, description, parameters, handler, model, retry_safe, capabilities
+        )
 
     def warn(self, message: str) -> None:
         """记录一条不致命的问题（例如某个 MCP server 连不上），会显示在插件状态里。"""
@@ -225,11 +237,14 @@ class PluginLoader:
             plugin_id=manifest.id,
             settings=loaded.settings,
             directory=manifest.directory,
-            _register=lambda fn, name=None, retry_safe=True: self._register(
-                loaded, fn, name=name, retry_safe=retry_safe
+            _register=lambda fn, name=None, retry_safe=True, capabilities=None: self._register(
+                loaded, fn, name=name, retry_safe=retry_safe, capabilities=capabilities
             ),
-            _register_schema=lambda name, description, parameters, handler, model, retry_safe: (
-                self._register_schema(loaded, name, description, parameters, handler, model, retry_safe)
+            _register_schema=lambda name, description, parameters, handler, model, retry_safe=False, capabilities=None: (
+                self._register_schema(
+                    loaded, name, description, parameters, handler, model, retry_safe,
+                    capabilities=capabilities,
+                )
             ),
             _unregister=lambda name: self._unregister(name),
             _warn=loaded.warnings.append,
@@ -258,11 +273,23 @@ class PluginLoader:
             missing = ", ".join(sorted(declared - set(added)))
             raise ValueError(f"清单声明的工具没有注册：{missing}")
 
-    def _register(self, loaded: LoadedPlugin, fn: ToolFunc, *, name=None, retry_safe=True):
-        register_tool(fn, name=name or fn.__name__, retry_safe=retry_safe)
+    def _register(
+        self, loaded: LoadedPlugin, fn: ToolFunc, *, name=None, retry_safe=True, capabilities=None
+    ):
+        register_tool(
+            fn, name=name or fn.__name__, retry_safe=retry_safe, capabilities=capabilities
+        )
 
     def _register_schema(
-        self, loaded: LoadedPlugin, name, description, parameters, handler, model, retry_safe=False
+        self,
+        loaded: LoadedPlugin,
+        name,
+        description,
+        parameters,
+        handler,
+        model,
+        retry_safe=False,
+        capabilities=None,
     ) -> None:
         spec = {
             "type": "function",
@@ -272,7 +299,9 @@ class PluginLoader:
                 "parameters": parameters,
             },
         }
-        register_external_tool(spec, handler, model, retry_safe=retry_safe)
+        register_external_tool(
+            spec, handler, model, retry_safe=retry_safe, capabilities=capabilities
+        )
 
     def _unregister(self, name: str) -> None:
         unregister_tool(name)

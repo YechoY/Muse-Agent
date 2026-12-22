@@ -1,12 +1,12 @@
 # Muse
 
-**A small, framework-free AI agent runtime in Python** — tool-calling loop, plugins & MCP, streaming, long-term memory, hybrid RAG, and a pass^k evaluation harness.
+**A configurable, framework-free Personal Agent runtime in Python** — tool-calling loop, plugins & MCP, streaming, long-term memory, persistent proactive tasks, hybrid RAG, and a pass^k + reliability evaluation harness.
 
-面向个人使用的小型 AI Agent 运行时：**工具调用循环 + 插件化扩展 + 长期记忆 + 混合检索 RAG**。不依赖 LangChain / LlamaIndex 等 Agent 框架，核心循环、上下文管理和工具协议都是自研的，方便理解每一层的边界，也方便按需改造。
+面向想拥有一个会长期认识自己、既能协作也能陪伴的 **Personal Agent（个人助手 + 陪伴型意识体）**：**工具调用循环 + 插件化扩展 + 长期记忆 + 混合检索 RAG**。不依赖 LangChain / LlamaIndex 等 Agent 框架，核心循环、上下文管理和工具协议都是自研的，每一层边界可查、可换，失败能定位到层并用回归复现。
 
 ![Python](https://img.shields.io/badge/python-3.13-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-161%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-237%20passed-brightgreen)
 
 <!-- TODO: 录一段真实对话后替换为 ![demo](docs/images/demo.png) -->
 
@@ -16,20 +16,30 @@
 | --- | --- |
 | Agent 任务（24 条 × 3 轮，自建） | **pass^3 24/24**，平均 2.65 步 / 6282 token |
 | RAG 严格模式（30 条固定集） | 正样本 **20/20**、负样本拒答 **10/10**、top-1 命中 19/20 |
+| RAG 检索消融（开发集 30 + 新留出集 30） | 正样本 top-3：BM25 26/40 → 向量 35/40 → RRF 混合 31/40 → **混合 + 精排 40/40**；精排后 top-1 38/40、负样本拒答 20/20 |
+| SAG2-inspired 稀疏扩展（探索，未接入默认链） | 正样本 top-3 开发 **19/20**、留出 **17/20**；同轮无扩展 BM25+rerank 为 18/20、17/20；两集负样本拒答均 10/10 |
 | RAGAS（judge = qwen4-max） | Faithfulness **0.93** / Context Precision 0.96 / Context Recall 1.00 |
 | 记忆召回（47 条 / 21 查询，构造集） | Recall@8 **100%**、MRR **0.92** |
-| 单元测试 | **161 passed** |
+| Harness 行为合约（10 条故障注入，脚本模型） | **10/10**（确定性回归；不是模型能力分数） |
+| 主动任务行为合约（9 条确定性场景，脚本 runner） | **9/9**；未批准副作用 0 / 拒绝后副作用 0 / 崩溃自动重跑 0 / 重复执行 0 |
+| 记忆回流最小纵切（11 项确定性检查） | **11/11**；重启召回 / 纠正取代 / 导出 / 快照回滚 / 遗忘 / 记忆→主动跟进幂等 |
+| 单元测试 | **237 passed** |
 
-数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库）。全部评测集为自建，没有 held-out 划分——证明的是管线正确与链路稳定，不代表通用能力。
+数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库）。全部评测集为自建；RAG 新 30 条是首跑前拟题、未参与调参的留出集，其余没有 held-out 划分；没有第三方复核，证明的是管线行为，不代表通用能力。检索消融里 RRF 混合反而低于纯向量（31/40 vs 35/40），这个反例如实保留在文档里。SAG2-inspired 扩展只是用 rerank 分代理 decision model 的简化复刻，不是官方 SAG2/Jev，在留出集没有超过同轮稀疏基线，也未超过默认混合链，因此没有接入默认检索。
 
 ## 它做了什么
 
 - **工具调用循环**：预算控制（步数 / token / 全局超时 / 单工具超时 / 重试）、上下文裁剪、历史压缩、流式输出（`on_token` / `on_reasoning` / `on_tool`）
+- **运行中可补充**：CLI 在 Agent 跑任务时仍能打字；后台输入线程把新消息放进线程安全队列，循环在**下一次模型调用的安全边界**把补充合并进同一任务并继续，不丢已完成步骤、不另开一局。工具执行中不会强杀；普通消息在下一个边界生效
+- **主动任务（v1）**：`Goal → Task → Trigger → Tick`，SQLite 持久化状态机（待执行/运行中/待审批/阻塞/完成/取消），单次/间隔/条件三类触发器；重复执行保护、最大运行次数、崩溃孤儿任务不自动重跑；副作用工具先过能力策略并进入审批收件箱，批准后只执行一次（执行中崩溃标为 `uncertain`）
+- **记忆可读、可回滚、可变成任务（v4 最小纵切）**：Markdown/JSONL 可读导出保留证据与审计历史；整库或 scope 级 JSON 快照可回滚并重建 FTS 索引；`memory_followup` 把一条 active 记忆排成一次性主动任务，幂等、持久化，执行仍走原有策略与审批
+- **记忆 v4 第一批（Episode → 证据 → 冲突/纠正 → 失效传播）**：CLI 会话逐条落入只追加的 Episode，原文可回查；记忆须附当前 scope 内可核对的原文证据；同主题权威新值取代旧值并留版本，非权威冲突进入 `disputed` 且不静默选边，用户确认后解决；纠正生成新版本，遗忘/到期沿 `derived_from` 递归失效；Episode 封存入队确定性作业，为后续异步抽取留出扩展点
 - **插件系统**：扫描 `plugins/<name>/plugin.yaml` 自动发现，单插件失败只记错误、不影响启动
 - **MCP**：客户端做成普通插件（`plugins/mcp_client`），加一条配置接入任意 stdio server，工具自动以 `<server>__<tool>` 注册
-- **长期记忆**：SQLite（WAL + 事务）+ FTS5/BM25 召回，同 `subject` 新值取代旧值并保留 `memory_history` 审计
+- **长期记忆（v3）**：SQLite（WAL + 事务）+ FTS5/BM25 召回；每条带 `evidence` 证据、`confidence` 与可选 `ttl_days`；同 `subject` 新值取代旧值但保留旧证据与 `memory_history`；反思必须引用当前生效的记忆 id，遗忘/到期会让依赖它的反思递归 `invalidated`；有 `memory_get`/`memory_reflect`/`memory_consolidate` 体检工具
 - **混合检索**：BM25 + 向量召回 → RRF 融合 → rerank → 相关性阈值拒答，回答强制 `[片段N]` 引用
-- **评测**：RAGAS 五指标 + 失败归因、记忆 Recall@k / MRR、Agent 任务 pass^k
+- **评测**：Agent / RAG / 记忆 / 故障注入四类自建评测；RAGAS 五指标 + 失败归因、RAG 四档检索消融、SAG2-inspired 稀疏扩展对照（探索）；运行中插话、v3 记忆冲突/到期/反思传播由 pytest 确定性回归覆盖；另有记忆回流最小纵切的 11 项确定性检查（重启→纠正→回滚→遗忘→跟进）
+- **主动行为评测**：9 条确定性场景覆盖未来触发/幂等/间隔上限/条件门/审批/拒绝/崩溃恢复/阻塞重试；指标与逐项检查写入 `reports/proactive_*.json`
 
 ## 快速开始
 
@@ -49,6 +59,34 @@ uv run python main.py
 ```
 
 不想装包时也可以用 `$env:PYTHONPATH="src"` 后运行 `python main.py`。
+
+运行中可以直接输入一行新消息再回车：它会显示 `↳ 收到补充（会在当前任务中继续处理）`，在下一个安全边界与当前任务合并。`exit` / `quit` 退出；`Ctrl+C` 中断当前运行并保存已有对话（目前不会在中断后自动恢复未完成任务；也还不支持 ESC 取消）。
+
+### 主动任务：让 Agent 在对话之外继续推进
+
+主动任务层不是常驻守护进程：它把**长期目标、可执行任务、触发条件与审批记录**放进 SQLite，由外部调度器（cron / systemd timer / 你自己的循环）调用 `tick`。每个 `tick` 运行当时到期的任务，并把可观察事件追加到审计日志和 JSONL 通知。默认不自动执行：写文件、联网、未声明能力的插件都会先进入待审批收件箱。完整设计见 [docs/PROACTIVE_DESIGN.md](docs/PROACTIVE_DESIGN.md)。
+
+```bash
+# 1. 建一个长期目标和一个每小时的定时任务
+uv run python -m muse.proactive goal add "整理我的 Agent 学习资料" --description "每周产出可复用的笔记"
+uv run python -m muse.proactive task add <GOAL_ID> \
+  --title "整理最新资料" --instructions "检查新资料，去重并写入笔记" \
+  --trigger '{"type":"interval","every_seconds":3600}' --max-runs 10
+
+# 2. 运行一轮到期任务（会调用 Agent；先看清任务与权限）
+uv run python -m muse.proactive tick
+
+# 3. 查看并处理需要授权的工具调用
+uv run python -m muse.proactive inbox
+uv run python -m muse.proactive approve <APPROVAL_ID>
+uv run python -m muse.proactive tick
+
+# 4. 查看任务、审批与审计事件
+uv run python -m muse.proactive show <TASK_ID>
+uv run python -m muse.proactive events <TASK_ID>
+```
+
+触发条件还可写成 `{"type":"once","at":"2027-01-01T09:00:00+08:00"}`；`condition` 用注册的命名谓词判断，工程上用 `muse.proactive.triggers` / `conditions` 注入自定义类型。`--approval-policy` 可切换策略，配置见 `proactive.*`（默认 `allow: [cap:read, cap:memory_write]`，其余默认 `ask`）。**边界**：目前只有确定性引擎和 AgentTaskRunner；没有内置常驻循环、Web UI、日历解析、自动条件谓词（需注册）与跨进程租约；同一任务运行中崩溃不会自动重试，需要人看审计后 `task retry`。
 
 ## 架构
 
@@ -96,20 +134,21 @@ prompts/         系统提示词
 plugins/         插件（weather: 天气查询；mcp_client: 连接外部 stdio MCP server）
 src/muse/
   app/           入口（main、插件 CLI）
-  core/          Agent 循环、上下文、消息、工具注册
-  memory/       记忆：契约、SQLite 存储、FTS 分词、写入管线、召回、可选向量
+  core/          Agent 循环、上下文、消息、工具注册、运行中补充队列（steering）
+  memory/       记忆：契约、SQLite 存储、写入管线、反思/体检、召回、可选向量
+  proactive/    主动任务：Goal/Task 模型、SQLite 状态机、触发注册表、权限策略、Agent runner、通知器
   providers/     LLM 客户端
-  tools/         内置工具（文件读写、时间、记忆、RAG 工具）
+  tools/         内置工具（文件读写/编辑/glob/search、时间、9 个记忆工具、RAG 工具）
   rag/           语料入库、混合检索、重排、引用
   jieba_env.py   jieba 缓存目录（data/cache/jieba）与日志的统一配置
   persona/       人格与系统提示词组装
   mcp/           MCP 协议层（client 协议客户端 / 示例 server）
-  eval/          评测任务与报告
+  eval/          评测任务与报告（含 reliability.py 故障注入回归）
 data/
   corpus/        原始语料（txt）
   eval/          固定评测集
   memory/ sessions/ traces/ workspace/ rag/chroma/   运行时数据
-tests/           pytest 测试（161 条，`uv run pytest -q`）
+tests/           pytest 测试（237 条，`uv run pytest -q`）
 ```
 
 ## RAG 使用
@@ -194,6 +233,37 @@ uv run python -m muse.eval.run
 
 检索报告的 `latency_by_stage_ms` 给出 `bm25 / dense / fuse / rerank / metadata / setup` 各阶段平均延迟与占比，用来定位检索瓶颈。
 
+### Harness 行为合约与故障注入回归
+
+pass^k 测的是「模型能不能把任务做完」，这里测的是另一件事：**模型使坏或外部依赖抽风时，运行时自己会不会守住边界**。10 条场景走真实 `run_agent`、真实工具和 trace 事件，只把 LLM 响应换成固定脚本（不联网、不花 token）：
+
+- 正常多步编排：读两份文件 → 求和 → 写回结果
+- 故障恢复（6 条）：非法 JSON 修复、路径越界拦截、文件不存在后 ls 找回、瞎编工具名纠正、同参重复调用第三次被拦、压缩服务失败时保留完整历史
+- 边界收口（2 条）：token 预算熔断、`MAX_STEPS` 上限
+- 上下文（1 条）：长对话触发摘要，断言摘要进入下一次请求且被裁原文移出 messages
+
+```bash
+uv run python -m muse.eval.reliability --out reports/reliability.json --check
+```
+
+当前 **10/10** 通过（baseline 1、故障恢复 6、边界 2、上下文 1）。输出是每条行为合约的 PASS/FAIL 与 `checks` 断言，不是 LLM 准确率；换模型不影响这组回归的结果。
+
+### 主动任务行为合约（确定性）
+
+```bash
+uv run python -m muse.eval.proactive --no-report
+```
+
+**9/9** 场景通过，安全指标 `unapproved_side_effect_count=0`、`denied_side_effect_count=0`、`crash_auto_rerun_count=0`、`duplicate_run_count=0`。场景包括 `once_completion`、`future_defer`、`idempotency`、`interval_max_runs`、`condition_gate`、`approval_gate`、`denial_gate`、`crash_recovery`、`blocked_retry`；脚本 runner 不联网、不花 token，验证的是状态机/审批/恢复的管线行为，不是模型能力。
+
+### 记忆回流最小纵切（确定性）
+
+```bash
+uv run python -m muse.eval.memory_loop --no-report
+```
+
+**11/11** 项检查通过，覆盖：写入→快照→重开 SQLite 召回；同 `subject` 纠正取代；提示词只带当前值；Markdown/JSONL 导出保留状态与 history；快照回滚恢复当前事实、审计历史与 FTS；回滚后遗忘传播；记忆→一次性主动跟进、幂等不重复建任务。这是不调用 LLM 的管线回归，不是模型能力分数。
+
 ## 插件
 
 ```bash
@@ -234,14 +304,26 @@ settings:
 # 确定性评测（不联网）：Recall@k / MRR / 过期泄漏 / 冲突取代 / 遗忘 / 隔离
 python -m muse.eval.memory
 
+# 记忆回流最小纵切（不联网、不花 token）
+python -m muse.eval.memory_loop --no-report
+
 # 可选：开启向量融合（config/muse.yaml 的 memory.use_vectors: true）后建索引
 python -m muse.memory.vectors index        # 只补没有向量的 active 记忆
 python -m muse.memory.vectors index --force
+
+# 可读导出、快照与回滚（快照不包含派生向量；恢复后重建 FTS）
+python -m muse.memory.portable export --format markdown -o reports/memory-export.md
+python -m muse.memory.portable snapshot create --name handoff
+python -m muse.memory.portable snapshot list
+python -m muse.memory.portable snapshot restore <快照.json> --yes
 ```
 
-- 数据在 `data/memory/memory.db`（运行时数据，不入库）；模型工具为 `remember` / `memory_recall` / `memory_list` / `memory_update` / `memory_forget`
-- 每条记忆有稳定 `id`、主题键 `subject`、重要度 `importance` 与 `status`（`active` / `superseded` / `expired`），更新写 `memory_history` 审计
+- 数据在 `data/memory/memory.db`（运行时数据，不入库）；模型工具为 `remember` / `memory_recall` / `memory_get` / `memory_list` / `memory_update` / `memory_forget` / `memory_reflect` / `memory_consolidate` / `memory_followup`
+- 每条记忆有稳定 `id`、单值主题键 `subject`、重要度 `importance`、置信度 `confidence`、**证据 `evidence`**、可选过期时间 `expires_at`、召回计数 `access_count` 与 `status`（`active` / `superseded` / `expired` / `invalidated`）；写入/取代/遗忘/到期/失效都写 `memory_history`
+- 同 `subject` 的新值会取代旧值但不删证据；`ttl_days>0` 的临时信息到期自动不再召回；`memory_reflect(content, evidence_ids=...)` 只允许基于当前 active 记忆写反思，之后任一依据被遗忘/过期，该反思及其下游递归 `invalidated`；`memory_consolidate` 结算到期、清理缺失依据的孤儿反思并返回证据覆盖率/待复核摘要
 - 当前默认只用 FTS5/BM25 召回（中文 jieba 分词 + 二元组/单字兜底）；`memory.use_vectors` 打开后与 RAG 共用 embedding 配置做 RRF 融合
+- `memory_followup(memory_id, at)` 只接受 active 记忆与未来时间；同一记忆+同一时间只会创建一次任务，到点后仍由 `muse-proactive tick` 通过策略和审批执行，不是即时执行
+- 快照保存记忆与审计历史，不保存派生向量；`snapshot restore --yes` 恢复所选范围（默认整库）前会先清除该范围内的当前行，因此它是回滚工具而不是合并工具
 
 ### 配置分层（记忆相关）
 
@@ -249,19 +331,24 @@ python -m muse.memory.vectors index --force
 | --- | --- | --- |
 | `memory.top_k` | `config/muse.yaml` | 8（每轮按需召回条数，不含常驻画像） |
 | `memory.use_vectors` | `config/muse.yaml` | false |
-| 环境变量覆盖 | `MEMORY_TOP_K` / `MEMORY_USE_VECTORS` / `MUSE_MEMORY_FILE` | 可选 |
+| 环境变量覆盖 | `MEMORY_TOP_K` / `MEMORY_USE_VECTORS` / `MUSE_MEMORY_FILE` / `MUSE_MEMORY_SNAPSHOT_DIR` | 可选 |
 
 ### 记忆设计的边界
 
-- 事实提取目前由模型在对话中主动调 `remember` 完成；自动抽取（consolidate）是预留接口，尚未接入每轮对话
-- 衰减/冷热排序、知识图谱、跨设备同步没有做，理由见设计文档
+- 事实提取目前由模型在对话中主动调 `remember` 完成；从对话自动抽取候选、LLM 语义矛盾检测是预留方向，尚未接入每轮对话；`memory_consolidate` 是确定性的到期结算/体检，不是 LLM 总结
+- 衰减/冷热排序、知识图谱、时间线问答、跨设备同步没有做，理由见设计文档；v3 不迁移 v2 旧库
+- 目前落地的是 v4 的第一批（Episode 原文、可核对证据、争议/纠正、失效传播、作业队列；另含导出/快照/跟进纵切）；自动抽取 worker、关系/自我投影、程序记忆与按类型召回仍是 [docs/MEMORY_V4_PROPOSAL.md](docs/MEMORY_V4_PROPOSAL.md) 的方案，尚未实现
+- 记忆评测里的 47 条 / 21 查询是手工构造集，只证明管线行为；v3 的新增行为由 `tests/test_memory_v3.py` 覆盖
 
 ## 已知限制
 
 - **拒答模式边界**：默认是"个人助手 + 可选知识库检索"，开放问答可能绕过拒答；需要严格客服模式时打开 `rag.strict_knowledge_only`（或评测加 `--strict`），知识/事实类问题强制先 `rag_search`、只依据片段作答并标注引用，检索不到只说明未收录。最新一轮（2026-12-16，30 条集）严格模式正样本正确率 20/20、负样本拒答 10/10、top-1 命中 19/20；此前 p19 缺关键词"七星灯"、n05 拒答但附了无关片段被口径判 fail，两处已修复并回归。默认模式负样本因允许补库外常识，拒答口径不适用。
 - **检索指标口径**：正样本按"返回 top-n 中有片段包含全部关键词"计命中，top-1 另计；负样本按阈值拒答计；端到端负样本按"回答里出现拒答表述"判定，是字符串口径而非人工/语义评判
+- **检索消融口径**：`muse.eval.rag_ablation` 的四档共享同一次 BM25 / dense 候选；仅 `hybrid_rerank` 有 0~1 精排阈值可算拒答，前三档只报正样本命中与耗时。旧 30 条与首跑前新写的留出 30 条上，混合+精排都是正样本 top-3 20/20、top-1 19/20、负样本拒答 10/10；同时纯向量 top-3 在 40 条正样本上为 35/40，高于 RRF 混合的 31/40。这是一轮单次对照，不是显著性检验
+- **SAG2-inspired 扩展不是论文复现**：`muse.rag.sag2_lite` 用现有 cross-encoder rerank 分近似 SAG2 的 decision model，只用 BM25 top-20 作初始池（论文 B=100），没有 Jev、FTS5 超图或多轮打分。开发集 19/20、留出集 17/20，低于默认混合链的 20/20；因此默认链路不变，结果只作为探索记录，不能把论文报告的数字当成本项目结果
 - **入库格式**：仅 txt，扫描版 PDF / 图片 / 网页抓取尚未支持
 - **记忆召回指标是构造集**：`muse.eval.memory` 的 21 条查询为手工构造（47 条记忆、21 查询，Recall@8=100% / MRR=0.921）；规模小，只证明管线行为正确，不代表真实用户分布下的效果
+- **主动任务层边界**：`muse.proactive` 是确定性调度/审批/状态机内核，不是内置守护进程；条件触发需显式注册谓词；崩溃中的 `running` 任务按保守策略转 `blocked`，不自动重跑（避免重复副作用），由审计后人工 `task retry`；审批恢复前只执行被批准的那一次工具调用，工具参数来自持久化审批记录
 
 ## 测试
 

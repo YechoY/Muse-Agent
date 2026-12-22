@@ -6,7 +6,8 @@
    取 top_k；FTS 无命中时退化为按 importance/updated_at 取 top_k。
 3. 可选向量融合：配置 memory.use_vectors=true 时，用 RAG 同一套 embedding 客户端
    编码查询，与 FTS 用 RRF(k) 融合；embedding 失败自动降级为 FTS（不阻塞）。
-4. 只召回 active 且 scope 匹配的记忆；召回后批量更新 last_used_at。
+4. 只召回 active、未过期且 scope 匹配的记忆；召回后批量更新 last_used_at
+   并累加 access_count（冷热/整理分析用）。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from muse.memory.models import (
     MemoryItem,
     MemoryStore,
 )
+from muse.memory.pipeline import expire_due
 from muse.memory.store import get_store
 from muse.memory.tokenize import build_match_query, query_tokens
 
@@ -51,6 +53,7 @@ def recall_profile(
 ) -> list[MemoryItem]:
     """常驻画像：profile/preference 中重要度高的记忆"""
     store = store or get_store()
+    expire_due(store=store, scope=scope)
     top_n = PROFILE_TOP_N if top_n is None else top_n
     if top_n <= 0:
         return []
@@ -92,6 +95,7 @@ def recall_memories(
 ) -> list[MemoryItem]:
     """召回与 query 相关的 active 记忆（不含常驻 profile 块，避免重复注入）"""
     store = store or get_store()
+    expire_due(store=store, scope=scope)
     query = (query or "").strip()
     active = store.list(scope=scope)
     if not active:
@@ -167,7 +171,12 @@ def render_memories(memories: list[MemoryItem]) -> str:
     lines = []
     for m in memories:
         subject = f"（主题：{m.subject}）" if m.subject else ""
-        lines.append(f"- [{m.id}]（{m.category}，重要度 {m.importance}）{m.content}{subject}")
+        evidence = f"｜依据：{m.evidence[:120]}" if m.evidence else ""
+        expiry = f"｜到期：{m.expires_at[:10]}" if m.expires_at else ""
+        lines.append(
+            f"- [{m.id}]（{m.category}，重要度 {m.importance}）"
+            f"{m.content}{subject}{evidence}{expiry}"
+        )
     return "【关于用户的长期记忆】\n" + "\n".join(lines)
 
 

@@ -76,6 +76,18 @@ memory:
   top_k: 8                # 每轮按当前输入按需召回的条数（不含常驻 profile）
   use_vectors: false      # 开启后与 FTS5 用 RRF 融合；需先跑 `python -m muse.memory.vectors index`
 
+proactive:
+  enabled: true
+  db_path: data/proactive/proactive.db
+  notify_path: data/proactive/notifications.jsonl
+  default_action: ask                      # 未命中规则时的默认动作：allow | ask | deny
+  # 规则支持工具通配符（如 write_file / send_*）或 cap:<能力>；
+  # 显式工具规则优先于能力规则；同一层级 deny > ask > allow。
+  allow: [cap:read, cap:memory_write]      # 只读与长期记忆写入自动放行
+  ask: []                                  # 其余工具（写文件/联网/未声明的新插件）默认先问
+  deny: []
+  max_tasks_per_tick: 8                    # 每次 tick 最多执行多少个任务，防止失控
+
 paths:
   data_dir: data
   workspace: data/workspace

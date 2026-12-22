@@ -1,162 +1,220 @@
-# 记忆系统设计（v2）
+# 记忆系统设计（v3）
 
-> 面向长期演进的 durable 设计：新增能力以**加表 / 加索引 / 加策略**的方式扩展，不推翻字段与表结构。
+> 面向个人 Agent 的长期记忆：**每条记忆带证据，新值取代旧值但不删历史，临时信息可以到期，反思必须建立在仍生效的证据上，遗忘会沿依赖链传播。**
+>
+> v3 重写了数据模型和写入/反思链路，不兼容 v2 的旧库。旧数据没有真实使用积累，因此没有保留迁移层。
 
 ## 1. 为什么不是「一个 JSON + 全量注入」
 
-个人 agent 的记忆会持续累积：越往后条目越多，全量拼进 system prompt 既贵又会被噪声稀释；同 key 原地覆盖会丢历史，冲突无法追溯。所以记忆必须是**独立存储 + 按需召回**，而不是 prompt 里的一个列表。
+个人 Agent 的记忆会持续累积：越往后条目越多，全量拼进 system prompt 既贵又会被噪声稀释；同 key 原地覆盖会丢历史，冲突无法追溯。所以记忆必须是**独立存储 + 按需召回 + 有生命周期的写入管线**，而不是 prompt 里的一个列表。
 
-参考的行业做法：
+参考的行业做法（2026-12 调研，代码/文档见调研记录）：
 
-| 系统 | 核心机制 |
+| 系统 | 吸收的机制 |
 |---|---|
-| Mem0 (arXiv:2504.19413) | 每轮从对话提取候选事实，与已有记忆比较后做 ADD / UPDATE / DELETE / NOOP，向量（可选图）召回 |
-| Letta / MemGPT | memory blocks 常驻上下文 + archival memory 外存按需检索 + recall memory 搜索历史对话 |
-| Zep / Graphiti | 时序知识图谱：新事实使旧边失效（invalid_at）而非删除，保留历史与来源 |
-| Claude memory tool | 目录式文件记忆，模型用工具 CRUD，跨会话持久，按需检索 |
-| ChatGPT | saved memories + 历史对话引用，可自动保存/合并/删除，用户可管理 |
-| Hermes | 分层记忆：agent 笔记 + 用户画像 + 会话全文 FTS 搜索 + 技能（程序性记忆） |
+| Mem0 | 写入不是 INSERT 就完了，而是比较后 ADD / UPDATE / DELETE / NOOP |
+| Zep / Graphiti | 新事实使旧事实失效而非消失，保留时间与来源 |
+| Letta / MemGPT | 常驻画像块 + 外存按需检索 |
+| Hindsight | retain / recall / reflect：把「反思」做成独立记忆，并带依据 |
+| Muse（个人 Agent） | 记忆带证据与状态；后台整理；冲突、遗忘与来源可追溯 |
 
-共同点（本项目的取舍依据）：
-
-1. **分层**：常驻的核心事实 vs 按需检索的外存，不能全量塞上下文。
-2. **写入是管线**：不是「存一条」，而是「提取 → 去重 → 冲突/更新 → 记录来源」。
-3. **不丢历史**：更新不销毁旧值，可追溯、可回滚。
-4. **可遗忘、可管理**：软删除、用户可见、可纠正。
-5. **评测驱动**：记忆的好坏只能靠跨会话场景评测，不是靠「能存进去」。
+本项目的取舍：先把**数据模型、证据、生命周期、反思与遗忘传播**做扎实，再谈向量、图谱和自动抽取。
 
 ## 2. 分层与边界
 
 | 层 | 内容 | 生命周期 | 是否注入 prompt |
 |---|---|---|---|
 | Working memory | 当前会话消息（`data/sessions/*.json`，已有压缩/摘要） | 一次会话 | 最近 N 轮 + 摘要 |
-| Long-term semantic / episodic / procedural | 本条目的 `memory_items` 表：用户事实、偏好、事件、任务、画像、技能说明 | 跨会话、长期 | 召回 top-k |
-| Archive | 被 supersede / forgot 的旧条目 | 永久保留 | 不注入 |
+| Profile | `category in (profile, preference)` 且 `importance >= 4` 的 active 条目 | 跨会话 | 常驻，top 5 |
+| Long-term memory | `memory_items` 表：画像、偏好、事实、事件、任务、做事方式、反思 | 跨会话；可带有效期 | 按需召回 top-k |
+| Archive | `superseded` / `expired` / `invalidated` 的旧条目 | 保留在库里 | 不注入，可审计 |
 
-「记忆」与 RAG 的关系：`memory` 存的是**关于用户、跨会话仍有效的状态**；RAG 存的是**外部静态知识**。两者都有向量索引但表、工具、评测互相独立。
+「记忆」与 RAG 的关系：`memory` 存的是**关于用户、跨会话仍有效的状态**；RAG 存的是**外部静态知识**。表、工具、评测互相独立；记忆召回不进入 RAG 的引用编号体系。
 
-## 3. 数据模型
+## 3. 数据模型（SQLite 单文件）
 
-SQLite 单文件 `data/memory/memory.db`（Python 内置 sqlite3，无新依赖；FTS5 用于检索；支持并发读写、事务、WAL）。
+`data/memory/memory.db`：SQLite WAL + 事务 + FTS5，无新依赖。
 
-### 3.1 memory_items（当前记忆）
+### 3.1 `memory_items`
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| id | TEXT PK | `mem_<12hex>`，创建后不变 |
-| scope | TEXT | 作用域（默认 `default`）；多用户/多工作区隔离维度，所有查询必须带 |
-| category | TEXT | 记忆类别：`profile`（长期画像）/ `preference`（偏好）/ `fact`（事实）/ `event`（事件）/ `task`（任务/目标）/ `procedure`（做事方式） |
-| content | TEXT | 记忆正文，自然语言一句话（如「用户住在上海」） |
-| subject | TEXT | 主题键（可空）。同一 subject 的新记忆会被判定为对旧值的更新 |
-| importance | INTEGER 1~5 | 重要度 |
-| confidence | REAL 0~1 | 置信度 |
-| status | TEXT | `active` / `superseded` / `expired` |
-| superseded_by | TEXT NULL | 被哪条取代 |
-| source | TEXT | 来源：`tool:remember` / `consolidate:<run_id>` / `import` / `user` |
-| created_at | TEXT ISO-8601 UTC | |
-| updated_at | TEXT ISO-8601 UTC | |
-| last_used_at | TEXT NULL | 最近一次被召回的时间（后续做衰减/冷热排序用，不改变语义） |
-| keywords | TEXT | 供 FTS 的检索文本（content + subject + 类别别名），由写入管线维护 |
-| meta | TEXT JSON | 预留扩展字段（如 `{"emotion":...}`），不改表结构 |
+| `id` | TEXT PK | `mem_<12hex>`，创建后不变 |
+| `scope` | TEXT | 作用域（默认 `default`）；所有查询带 scope，防跨用户泄漏 |
+| `category` | TEXT | `profile` / `preference` / `fact` / `event` / `task` / `procedure` / `reflection` |
+| `content` | TEXT | 记忆正文，一句完整的话 |
+| `subject` | TEXT NULL | 单值主题键。同一 scope + subject 的新 active 值会使旧值 `superseded` |
+| `importance` | INTEGER 1~5 | 重要度 |
+| `confidence` | REAL 0~1 | 置信度；推测不要写成高置信事实 |
+| `evidence` | TEXT | **来源证据**：用户原话/上下文摘录；反思存被引用依据的摘要 |
+| `expires_at` | TEXT NULL | ISO-8601 UTC 过期时间；为空=不过期。到期后 `expired` |
+| `access_count` | INTEGER | 被自动召回/按需召回累计次数（用于体检与冷热分析） |
+| `status` | TEXT | `active` / `superseded` / `expired` / `invalidated` |
+| `superseded_by` | TEXT NULL | 被哪条新记忆取代 |
+| `source` | TEXT | `chat` / `tool:remember` / `tool:memory_reflect` / `import` 等 |
+| `created_at`, `updated_at` | TEXT ISO-8601 UTC | 创建/最近更新时间 |
+| `last_used_at` | TEXT NULL | 最近一次被召回的时间 |
+| `keywords` | TEXT | FTS 用的检索文本（content + subject + 类别别名 + 证据关键词），写入管线维护 |
+| `meta` | TEXT JSON | 扩展元数据：反思的 `derived_from`/`reflection`，失效的 `invalidated_reason` 等 |
 
-可扩展：新类别直接写入新值，不需要改表；新元数据进 `meta`；需要**新维度**（如多模态附件）时加表。
+索引：`(scope,status)`、`(scope,subject,status)`、`(scope,status,expires_at)`。
 
-### 3.2 memory_history（变更历史，不可变追加）
+**状态语义**
+
+- `active`：生效，可被召回、可作为新反思的依据。
+- `superseded`：被同主题新值取代，保留旧正文/旧证据，`superseded_by` 指向新 id；不再召回。
+- `expired`：用户主动 `memory_forget`，或 TTL 到期；不再召回。
+- `invalidated`：**派生记忆（反思）的证据已经失效**。它不是用户的原始记忆；不再召回，可查历史与失效原因。
+
+### 3.2 `memory_history`（只追加审计）
 
 | 字段 | 说明 |
 |---|---|
-| id | 自增 |
-| memory_id | 对应 memory_items.id |
-| action | `created` / `updated` / `superseded` / `expired` / `consolidated` |
-| field | 变更字段（category / content / subject / importance ...），整条快照进 snapshot 列 |
-| before | 变更前值（JSON 或文本） |
-| after | 变更后值 |
-| reason | 原因 / 来源 run_id |
-| changed_at | 时间 |
+| `memory_id` | 对应记忆 |
+| `action` | `created` / `updated` / `superseded` / `expired` / `invalidated` |
+| `field`, `before`, `after` | 变更字段与前后值；整条快照可进 before/after |
+| `reason` | 原因：`source=...`、`superseded_by=...`、`ttl_expired`、`user_requested`、`evidence_missing_or_inactive` 等 |
+| `changed_at` | 变更时间 |
 
-用途：审计、回滚、为未来的时序查询（「用户上个月说住在哪」）提供数据，不需要提前建图谱。
+用途：回答「这条从哪来、什么时候变了、为什么失效」，支撑冲突与遗忘的审计。
 
-### 3.3 memory_embeddings（可选向量索引，默认不启用）
+### 3.3 `memory_embeddings` 与 `memory_fts`
 
-`memory_id`、`model`、`dim`、`vector`（BLOB float32）、`created_at`。默认走 FTS5 全文 + 关键词召回；启用后写入/召回与 RAG 的 embedding 客户端一致，直接复用 `muse.rag.embedding.embed_texts`，没配密钥时自动降级为 FTS 召回，不阻塞记忆功能。表已建好，切换不需要改数据。
+- 向量表 `(memory_id, model)`，BLOB float32；默认 `memory.use_vectors=false`，打开后与 RAG 共用 embedding 配置，FTS + 向量用 RRF(k=60) 融合；启用向量后 `memory.vectors index` 建索引，条目失效/删除时清掉对应向量。
+- `memory_fts` 是 `memory_items.keywords` 的 FTS5 虚表，trigram 由 jieba 预处理后的词/二元组/单字覆盖；由触发器随 INSERT / UPDATE keywords / DELETE 同步。
 
-### 3.4 FTS 索引
-
-`memory_fts` 是 `memory_items` 的 FTS5 虚表（`keywords`, `content`，trigram 分词器，中文>=3 字子串可匹配；SQLite ≥ 3.34 支持）。由 store 在写入/状态变化时维护，`content=''` 避免重复存储，只存索引。
-
-## 4. 写入管线（consolidate）
+## 4. 写入管线
 
 ```
-候选事实 { category, content, subject?, importance?, confidence? }
-   │ 规范化/校验
-   ▼
-与同 scope 的 active 记忆比较（subject 精确匹配 → 全文相似度候选）
-   ├─ 完全重复        → NOOP（返回已有，不写历史）
-   ├─ 同 subject 新值  → 旧条目 status=superseded，superseded_by=新 id；
-   │                    新条目 active；history 记 superseded + created
-   ├─ 与已有条目整合   → 明显是同主题的补充（如同 subject、或高相似且无矛盾）→ 更新 content/updated_at；
-   │                    history 记 updated 前后值
-   └─ 全新            → INSERT active；history 记 created
+函数入参 / 模型工具调用
+    │  normalize content、evidence、subject；校验 category、importance、confidence、scope、ttl
+    ▼
+先 expire_due：到期的 active → expired，并传播反思失效
+    ▼
+同 scope 查重（逐字相同）── 是 → unchanged，返回已有 id
+    │ 否
+    ▼
+若给了 subject：同 scope 同 subject 的 active 全部 superseded
+    │ （旧证据/旧正文保留；history 记 superseded，reason=superseded_by=<新 id>）
+    ▼
+INSERT 新条 active；history 记 created（source）
 ```
 
-- **两条写入通道**，共用同一管线：
-  1. 对话中模型调 `remember`（同步、可靠、可测试；system prompt 要求透露个人信息时主动调用）。
-  2. 可选离线整合：会话轮次结束后从最近对话中抽取候选（由调用方提供候选列表，管线不直接调模型，保持确定性可测；默认关闭，extractor 可插拔）。
-- **已落地 vs 预留**：记忆召回评测已落地（`src/muse/eval/memory.py`，确定性场景，不调 LLM）；向量索引入口已落地（`src/muse/memory/vectors.py`，默认 `memory.use_vectors=false`）；自动抽取器与 LLM 语义矛盾判定仅为接口预留，**当前未实现**。
-- **冲突策略**：显式 subject 冲突以新值为准但旧值不删（superseded），保留 `superseded_by` 与 history；隐式矛盾（无 subject、语义相反）不在本次范围——需要 LLM 语义判定，属于提取器职责。
-- **遗忘**：`forget` 支持按 id 或按 subject/content 关键词定位，置 `expired`；物理删除只留给用户显式 `purge`（不在模型工具里暴露）。
-- **事务**：一次 consolidate 的全部 SQL 在一个事务里。
+- **证据**：`remember` 的 `evidence` 存用户原话或上下文摘录；`memory_get` 可完整核对。没有证据的普通事实仍允许写入，但请在 `confidence` 上保守，并会被体检列入 `need_review`。
+- **有效期**：调用方传 `ttl_days>0`（API 也可传 `expires_at`，两者互斥）。重复写入同一 active 条目不会重置它的 TTL。
+- **冲突**：显式 `subject` 的新值为准，旧值不删只标记；没有 subject 的隐式语义矛盾不在本轮范围（需要 LLM 语义判定，属于尚未实现的自动抽取器）。
+- **事务**：写新条、旧条 supersede、history 在一个事务里（失败回滚）。
+- **不直接删除**：用户要求忘记走 `forget`；物理 `purge` 不暴露给模型。
 
-## 5. 召回策略
+## 5. 生命周期、反思与遗忘传播
 
-1. **常驻 profile 块**：`category in (profile, preference)` 且 importance≥4 的 top 5（按 importance + 最近更新）常驻 system prompt，满足「她是谁/偏好」这类每轮都要用到的记忆。条数上限可配置，避免膨胀。
-2. **按需检索**：其余 active 记忆用 FTS5（trigram，查询词转 OR 短语）召回最多 `candidate_k`，再用 BM25 排序取 top_k（默认 8）；启用向量时与 FTS 用 RRF(k=60) 融合。无命中时退化为按 importance/updated_at 取 top_k。
-3. **过滤**：严格 `status='active'` 且 `scope` 匹配；召回后批量更新 `last_used_at`（不异步阻塞）。
-4. **格式化**：id + category + importance + content；模型用 `memory_update(id, ...)`、`memory_forget(id)` 管理和纠正。
-5. **与 RAG 隔离**：记忆召回不调用 rerank、不进入 `rag_search` 的引用编号体系；prompt 标注为「关于用户的长期记忆」与「知识库片段」两段。
+### 5.1 TTL 到期
 
-## 6. 工具契约（模型可见）
+`expire_due(store, scope?, now?)`：扫描 active 且 `expires_at <= now` 的条目，状态置 `expired`，写 history（`ttl_expired`），删除向量；随后对每个受影响 scope 调 `invalidate_dependents(...)`。
 
-- `remember(content, category="fact", subject=None, importance=3)` → 写入并返回 id 或合并结果
-- `memory_recall(query="", top_k=8)` → 主动查记忆（可选，prompt 已自动注入相关记忆）
-- `memory_list(category=None, include_inactive=False)` → 列出全部
-- `memory_update(id, content=None, category=None, subject=None, importance=None)` → 修正一条记忆（写历史）
-- `memory_forget(id)` → 软删除
+### 5.2 反思（reflection）
 
-模型工具保持少而稳定；list/update/forget 让模型能自我纠正，覆盖「记错、记旧、用户要求删除」等场景。
+`create_reflection(content, evidence_ids, importance=4, confidence=0.75, subject=None, scope="default")`：
 
-## 7. 评测
+1. 先 `expire_due`。
+2. `evidence_ids` 可为逗号/空白分隔字符串或列表；必须非空、去重、**每条都存在且当前 `active`**，否则拒绝写入（“以下依据不存在、已遗忘或已过期，不能基于它们写反思”）。
+3. 反思以普通记忆存为 `category="reflection"`，`evidence` 写入被引依据的正文摘要（带 id），`meta={"derived_from": [id...], "reflection": True}`，`source="tool:memory_reflect"`。
+4. 反思也进入 FTS/可被召回；它是 model 在对话里主动提出、由管线校验证据后写入的，不会后台偷偷总结。
 
-`muse.eval.memory` 跑确定性场景（不依赖真实 LLM 回答质量）：
+### 5.3 遗忘传播
 
-- 写入正确性：字段、规范化、校验
-- 去重：重复事实不产生新条目
-- 更新/冲突：新值取代旧值，旧值仍可查历史，当前召回不再出现旧值
-- 遗忘：forget 后不再召回，仍可 include_inactive 查到
-- 跨会话召回：先写 30+ 条干扰记忆，再查目标条目的 Recall@k 与 top-1 命中
-- 隔离：scope 之间互不可见
-- 常驻 profile 不超过上限
-- 向量开关关闭时仍能召回（降级）
-- 工具：remember → recall → update → forget 全链路
+`forget_memory(id, reason="user_requested")` 把记忆置 `expired`（支持按精确 content 找 id），写 history，然后 `invalidate_dependents`：
 
-指标：Recall@8、MRR、重复写入率、过期记忆泄漏数（应为 0）。
+- 找出所有 active 记忆，`meta.derived_from` 与失效集有交集的条目（**任一依据失效就整条 invalidated**，隐私优先）。
+- 每条 invalidation 写 history，`meta.invalidated_reason` 记原因与依赖 id，删除向量；被 invalidated 的反思继续作为来源，迭代直到没有新的下游条目。
 
-## 8. 演进路线（不推翻当前结构）
+### 5.4 整理 / 体检
+
+- `memory_stats()`：生效/总条数、各状态分布、各类别、`evidence_coverage`、7 天内将过期、`need_review`（confidence<0.5 或缺 evidence）。
+- `consolidate_memories()`：`expire_due` 结算 TTL → 扫描 active 中有 `meta.derived_from` 的反思，**任一依据缺失或非 active** 就置 `invalidated`（`reason="evidence_missing_or_inactive"`），并递归传播下游 → 返回 `expired`、`invalidated_orphans` 与最新 stats。正常 forget/expire 已实时传播，这一步是兜底外部导入/手工改库留下的孤儿。
+- 这里不调用 LLM，也不总结用户对话；是确定性的维护与体检。
+
+## 6. 召回策略
+
+1. **常驻 profile**：`category in (profile, preference)` 且 `importance >= 4`，按重要度/最近更新取 top 5，注入 `【关于用户的长期记忆】`。
+2. **按需检索**：其余 active 记忆用 FTS5（jieba 预处理 + BM25）召回；启用向量时 RRF(k=60) 融合；无命中退化为 importance/updated_at top-k。默认 top_k=8（`memory.top_k`）。
+3. **过期过滤**：读取前先 `expire_due`（避免 TTL 到点仍被召回）；只返回 `active` 且 scope 匹配。
+4. **访问统计**：自动召回/工具 `recall_all` 会 `touch`（+access_count、last_used_at）；`memory_recall` 工具自身 `touch=False` 避免在核对时改变统计。
+5. **渲染**：`[id]（category，重要度 N）content（主题：...）｜依据：evidence[:120]｜到期：YYYY-MM-DD`；`memory_get` 返回完整 JSON + 最近 30 条 history。
+6. 与 RAG 隔离：记忆不进 `rag_search` 引用编号；分别标注为「关于用户的长期记忆」和「知识库片段」。
+
+## 7. 模型工具（9 个）
+
+| 工具 | 语义 |
+|---|---|
+| `remember(content, category="fact", subject="", importance=3, confidence=0.8, evidence="", ttl_days=0)` | 写一条关于用户的长期记忆；`evidence` 填原话/摘录，`ttl_days>0` 定时过期，`0` 长期保存。同 subject 新值取代旧值 |
+| `memory_recall(query="", top_k=8)` | 按需查 active 记忆（1~20 条）；返回 id、类别、重要度、置信度、正文 |
+| `memory_get(id)` | 核对单条的完整记录：evidence、source、expires_at、access_count、状态、最近 30 条 history |
+| `memory_list(category="", include_inactive=False)` | 列出记忆；可包含已取代/到期/遗忘/失效条目，带状态 |
+| `memory_update(id, content="", category="", subject="", importance=0, confidence=-1.0, evidence="", ttl_days=0)` | 按 id 修正；`ttl_days=-1` 取消过期，`0` 不修改；改 subject 会按冲突规则取代同主题旧值；补 evidence |
+| `memory_forget(id)` | 忘记一条；依赖它的反思自动 invalidated |
+| `memory_reflect(content, evidence_ids, importance=4, confidence=0.75, subject="")` | 基于当前 active 记忆写带依据的反思；校验不过则拒写 |
+| `memory_consolidate()` | 整理：结算 TTL、清理失效孤儿反思，返回体检摘要 |
+| `memory_followup(memory_id, at, title="", instructions="", approval_policy="default")` | 把一条 active 记忆排成未来一次性主动任务；同一记忆+时间幂等创建，不会立即执行，到点仍走策略与审批 |
+
+规则写在 `prompts/SYSTEM_PROMPT.md`：用户透露值得长期记住的个人信息才 remember，并填 evidence；推测/不确定用低置信度或先别记成事实；用户纠正用 `memory_update` 而不是再记一条；用户让删除用 `memory_forget`；反思必须用 `memory_reflect` 且给出依据 id；整理/体检用 `memory_consolidate`；需要未来跟进时用 `memory_followup`，时间必须晚于当前且任务由主动引擎到点执行。
+
+## 8. 评测与验证
+
+`python -m muse.eval.memory`（确定性、不联网、不调用 LLM）继续使用既有构造集：
+
+- 47 条记忆（15 核心 + 32 干扰）、21 条手工查询。
+- Recall@1 85.7%、Recall@3 100%、Recall@8 100%、MRR 0.921、过期泄漏 0。
+- 冲突取代 2/2；遗忘/隔离/向量降级通过；常驻画像 4 条满足约束。
+
+v3 新增的确定性回归在 `tests/test_memory_v3.py`（及既有 `tests/test_memory.py`）：
+
+- evidence / expires_at / access_count 真实持久化，重开 SQLite 仍在；召回递增 access_count；
+- TTL 到期从 recall/list/prompt 隐藏，history 记 expired；TTL 到期会 invalidated 依赖它的反思；
+- 带 evidence 的冲突 supersede 保留旧证据/副本身份；更新 evidence、ttl 清除、改 subject 再冲突；
+- 无 active 依据不能写反思；反思可被召回、evidence 含依据正文；
+- forget 递归 invalidated 两阶反思并清向量；history 可追；
+- consolidate 在**任一依据缺失或非 active** 时清理反思并传播下游，包括 mixed active/missing 情形；
+- stats 覆盖 evidence_coverage / expiring_soon / need_review；
+- 工具契约往返（remember → memory_get/recall → memory_reflect → memory_consolidate）。
+
+全量测试：`.venv\Scripts\python.exe -m pytest -q` → **237 passed**（2026-12-22，本机；含主动任务层、v4 最小纵切与 v4 第一批记忆核心新增回归）。
+
+**口径边界**：47 条评测集是手工构造的，只证明管线行为正确，不代表真实用户分布或线上 LLM 的提取质量；没有自动抽取/LLM 语义矛盾评测。RAGAS 分数只用于 RAG 质量参考，不是记忆指标。
+
+### v4 最小纵切（2026-12-22 已落地）
+
+不是完整 v4，只是先把「记忆能读出、能回滚、能变成下一次跟进」这条确定性管线打通：
+
+- `src/muse/memory/portable.py`：Markdown（active 按类别 + inactive 审计分节 + History）与 JSONL 导出；整库或 scope 级 JSON 快照；回滚在一个事务里替换该范围内 items/history、重建 FTS。
+- `src/muse/memory/followup.py` 与 `memory_followup` 工具：只接受 active 记忆和未来时间；幂等键 `memory-followup:{memory_id}:{ISO时间}`；写入 `followup_scheduled` history；不立刻执行，`muse-proactive tick` 到点才由原引擎策略/审批运行。
+- `src/muse/eval/memory_loop.py`：11 项确定性检查（重启召回/纠正取代/导出/快照回滚/FTS 重建/回滚后遗忘/记忆→主动跟进/幂等），2026-12-22 实跑 **11/11**。
+- 快照不含派生向量；恢复后依赖查询重建/缺向量时降级为 FTS。scope 快照只恢复该 scope，不触碰其他 scope。禁止把恢复当作合并。
+- 本节只记录最小纵切。其后已落地 v4 第一批（Episode、证据链、争议/纠正、失效传播、作业队列），见下节。
+
+### v4 第一批（2026-12-22 已落地，仍未完成全部 v4）
+
+- `src/muse/memory/v4_schema.py` + `models.py` + `store.py`：新增 `episodes`、`episode_messages`、`memory_evidence`、`memory_links`、`memory_jobs`，`memory_items` 增加 `kind/subject_key/valid_from/valid_to/sensitivity`。用户确认没有真实旧数据，直接重建空库，不写兼容迁移。`MemoryService` 是 v4 写入边界的唯一入口。
+- `src/muse/memory/episodes.py`：`EpisodeRecorder` 按 scope + session 复用 open Episode，消息逐条追加、`seq` 递增、`message_id` 幂等；只记 user/assistant/tool 的原文与工具名，拒绝落 system prompt、reasoning 和 tool 私有参数；封存时写 `content_hash`、`ended_at`，并在同一事务里幂等入队 `extract_episode`。封存后不能追加。
+- `src/muse/memory/service.py`：`remember` 必须给支持原文（`evidence.quote` 必须是当前 scope 中真实消息的子串）并记录 `source_kind`、消息时间与 `observed_at`；appraisal 可由 Agent 自主形成但不是事实；insight 必须通过 `derived_from` 链接到现有记忆。同内容证据追加/去重；同 `subject_key` 的权威新值使旧 `superseded` 并保留旧版本；非权威冲突将双方标 `disputed`、不默认选边，用户新的权威支持会解除争议；`correct` 生成新版本保留旧条目；`forget` 与 TTL 到期通过 `derived_from` 递归传播 `invalidated`。
+- `src/muse/memory/jobs.py`：SQLite 确定性 job 队列原语 `enqueue/get/list/claim_due/finish/fail`，租约、重试次数与退避入库；`EpisodeRecorder.seal_episode` 只入队不执行，供后续 worker 使用；不依赖每天打开应用。
+- `src/muse/app/cli.py`：会话启动/恢复时捕获 Episode，每轮记录用户输入与 agent 新增消息，退出或中断时封存入队。捕获失败不阻断对话。
+- `tests/test_memory_v4.py`（17 条）：只追加/幂等、证据必须原文可核对与 scope 隔离、去重与权威取代、争议与确认解决、纠正新版本、遗忘/TTL 失效传播（含 `disputed` 可遗忘/到期）、job 租约/重试与过期回收/fencing、跨 scope 去重与并发 claim、重复槽位冲突、同内容纠正解除争议、权威来源必须来自 user 消息、insight 的 `derived_from` 必须 active、appraisal/insight 边界。全量 **237 passed**。
+- 仍待实现：LLM 抽取/反思/程序候选、异步 worker 的实际执行与启动恢复、按类型召回与渐进披露、关系/自我投影、affect 标注、六变量激活排序与行为留出评测。相关设计与评估见 [MEMORY_V4_PROPOSAL.md](MEMORY_V4_PROPOSAL.md)。
+
+## 9. 当前状态与已知限制
+
+**已实现**：SQLite 存储/事务、history 审计、subject 取代、软删除、scope 隔离、常驻画像、FTS/BM25 召回、可选向量融合与降级、证据字段、TTL、access_count、反思与依据校验、遗忘/到期/孤儿清理的递归失效传播、9 个模型工具、导出/快照回滚、记忆→一次性主动跟进；v4 第一批的 Episode 原文捕获、可核对证据、`disputed` 争议状态、纠正版本与作业队列；确定性评测/回归。
+
+**尚未实现**（明确不做假成）：自动从对话抽取候选记忆（仍然由模型调 `remember`），LLM 语义矛盾检测（没有 subject 的冲突），图谱/实体关系，时间线问答，衰减/冷热排序，跨设备同步，多租户鉴权，记忆管理 UI。旧 v2 数据不迁移（无真实数据积累，v3 重写）。
+
+## 10. 演进路线
 
 | 阶段 | 做什么 | 是否改表 |
 |---|---|---|
-| 现在（v2） | SQLite + history + FTS5 召回 + 常驻 profile + 冲突 supersede + 工具 + 评测/向量开关 | — |
-| 后续 | 开启向量索引（已有表）→ RRF 融合 | 否 |
-| 后续 | 自动抽取管线（模型从对话产出候选）+ 矛盾检测 | 否（新增抽取器） |
-| 后续 | 图谱 / 实体关系（Zep 式时间边） | 新增表，旧表不动 |
-| 后续 | 衰减/冷热排序（用 last_used_at）/ 记忆管理页 | 否 |
+| 现在（v3 + v4 第一批） | 证据 + 生命周期 + 反思/遗忘传播 + 9 工具 + 导出/快照/跟进 + Episode/证据链/争议纠正/作业队列 + 237 tests | — |
+| 后续 | 自动抽取候选 + 语义矛盾检测（在管线外做 extractor，仍走同一写入契约） | 否 |
+| 后续 | 用 access_count/last_used_at 做冷热排序与复核提醒 | 否 |
+| 后续 | 图谱/实体关系、时间线 | 新增表 |
 
-不做的（目前无数据支撑、会变成过度设计）：知识图谱、自动总结常驻、跨设备同步、多租户鉴权。
-
-## 9. 当前实现状态与已知限制
-
-- FTS5 分词器用 `unicode61` + 写入前 jieba 预处理（`tokenize.py`）；中文索引侧含 jieba 词/二元组/单字，查询侧含词+二元组+非虚词单字，疑问词（什么/哪个等）不入查询。
-- **已实现**：SQLite 存储/事务回滚、history 审计、subject 取代、软删除、scope 隔离、常驻画像、FTS/BM25 召回、可选向量融合、embedding 异常降级、5 个模型工具。
-- **尚未实现**：向量索引默认关闭；自动抽取、LLM 语义矛盾检测、衰减排序、图谱/实体关系、跨设备同步、多租户鉴权。
-- **评测现状**：`python -m muse.eval.memory` 47 条记忆（15 核心 + 32 干扰）、21 条查询；Recall@1=85.7%、Recall@3=100%、Recall@8=100%、MRR=0.921、过期泄漏 0；冲突取代 2/2、遗忘/隔离/向量融合场景通过。数据是**手工构造**的，只证明管线行为正确，不代表真实分布效果。
-- **数据迁移**：旧 `data/memory/facts.json`（3 条：姓名/目标/偏好）已迁入 `data/memory/memory.db` 并删除旧文件；`src/muse/core/memory.py` 保留 `load_facts` / `save_fact` 旧函数名兼容。
+不做：为了“看起来高级”而没有评测支撑的图谱/多智能体记忆/自动常驻总结。

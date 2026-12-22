@@ -3,6 +3,7 @@
 from threading import Lock
 from typing import Any
 
+from muse.core.capabilities import Capability
 from muse.core.errors import FatalToolError, RetryableToolError
 from muse.core.tool import tool
 from muse.rag import retrieve as rag_retrieve
@@ -100,7 +101,7 @@ def _format(result: dict[str, Any]) -> str:
     return "\n\n".join(lines)
 
 
-@tool(retry_safe=True)
+@tool(retry_safe=True, capabilities=(Capability.READ,))
 def rag_search(query: str, top_n: int = 3, collection: str = "") -> str:
     """检索本地知识库中的相关片段，用于回答基于知识库的问题。query 是要检索的问题或关键词；top_n 是返回片段数（1-10，默认 3）；collection 是知识库名，留空使用默认知识库（不确定有哪些可先调用 rag_list_collections）。返回片段带 [片段N] 编号，回答时用该编号标注引用；若返回“没有找到与该问题相关的内容”则说明知识库中没有相关资料，应如实告知用户。"""
     query = (query or "").strip()
@@ -126,7 +127,7 @@ def rag_search(query: str, top_n: int = 3, collection: str = "") -> str:
     return _format(result)
 
 
-@tool()
+@tool(capabilities=(Capability.READ,))
 def rag_list_collections() -> str:
     """列出本地已有的知识库（名称 + 片段数），用于确认 rag_search 的 collection 参数"""
     rows = list_collections()

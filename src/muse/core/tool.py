@@ -1,7 +1,8 @@
 import inspect
 from concurrent.futures.thread import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
-from typing import Any, Callable, get_type_hints
+from typing import Any, Callable, Iterable, get_type_hints
+from muse.core.capabilities import CAPABILITY_ATTR, Capability, normalize_capabilities
 from pydantic import BaseModel, ValidationError, create_model
 
 from muse.config import TOOL_TIMEOUT
@@ -68,12 +69,19 @@ def build_spec(func: ToolFunc, name: str | None = None) -> dict[str, Any]:
     }
 
 
-def tool(func: ToolFunc | None = None, *, retry_safe: bool = True):
-    """注册工具。retry_safe=False 表示有副作用，超时后不要重试"""
+def tool(
+    func: ToolFunc | None = None,
+    *,
+    retry_safe: bool = True,
+    capabilities: Iterable[Capability | str] | Capability | str | None = None,
+):
+    """注册工具。retry_safe=False 表示有副作用；capabilities 是策略判断用的能力标签。"""
     def register(fn: ToolFunc) -> ToolFunc:
         _tools[fn.__name__] = (build_spec(fn), fn)
         _models[fn.__name__] = _build_model(fn)
         _retry_safe[fn.__name__] = retry_safe
+        if capabilities is not None:
+            setattr(fn, CAPABILITY_ATTR, normalize_capabilities(capabilities))
         return fn
 
     if func is None:
@@ -82,7 +90,11 @@ def tool(func: ToolFunc | None = None, *, retry_safe: bool = True):
 
 
 def register_tool(
-    func: ToolFunc, *, name: str | None = None, retry_safe: bool = True
+    func: ToolFunc,
+    *,
+    name: str | None = None,
+    retry_safe: bool = True,
+    capabilities: Iterable[Capability | str] | Capability | str | None = None,
 ) -> ToolFunc:
     """严格注册一个工具：名字已存在就抛 ValueError，不静默覆盖。
 
@@ -94,6 +106,8 @@ def register_tool(
     _tools[tool_name] = (build_spec(func, name=tool_name), func)
     _models[tool_name] = _build_model(func)
     _retry_safe[tool_name] = retry_safe
+    if capabilities is not None:
+        setattr(func, CAPABILITY_ATTR, normalize_capabilities(capabilities))
     return func
 
 
@@ -103,6 +117,7 @@ def register_external_tool(
     model: type[BaseModel],
     *,
     retry_safe: bool = False,
+    capabilities: Iterable[Capability | str] | Capability | str | None = None,
 ) -> None:
     """注册 schema 由外部提供的工具（如 MCP server），不走函数签名反射。
 
@@ -114,6 +129,8 @@ def register_external_tool(
     _tools[tool_name] = (spec, func)
     _models[tool_name] = model
     _retry_safe[tool_name] = retry_safe
+    if capabilities is not None:
+        setattr(func, CAPABILITY_ATTR, normalize_capabilities(capabilities))
 
 
 def has_tool(name: str) -> bool:

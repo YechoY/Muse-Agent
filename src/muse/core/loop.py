@@ -21,12 +21,15 @@ from muse.core.context import split_history, truncate_message
 from muse.core.compress import compress
 from muse.core.stream import collect_stream
 from muse.core.errors import InvalidArgumentError, RetryableToolError, FatalToolError
+from muse.core.policy import PendingToolAction, PolicyAction, ToolAuthorization
 from muse.core.tool import get_specs, run_tool
 from muse.core.trace import log_event
 from muse.llm import client
 
 
-RunReason = Literal["final_answer", "max_steps", "budget_exceeded", "timeout", "error"]
+RunReason = Literal[
+    "final_answer", "max_steps", "budget_exceeded", "timeout", "error", "awaiting_approval"
+]
 
 
 def _should_retry(exc: Exception) -> bool:
@@ -45,6 +48,8 @@ class RunResult:
     summary: str = ""   # 本次运行结束时的对话摘要，调用方要接住并存盘
     run_id: str = ""    # 对应 trace 里的 run_id，评测报告可以据此回放
     retrievals: list[dict[str, Any]] = field(default_factory=list)  # 本次运行内的 RAG 检索诊断
+    steered: int = 0    # 本次运行中途注入的用户补充消息数
+    pending_actions: list[PendingToolAction] = field(default_factory=list)
 
 
 def _payload(messages: list[dict[str, Any]], summary: str) -> list[dict[str, Any]]:
@@ -72,21 +77,35 @@ def run_agent(
     on_token: Callable[[str], None] | None = None,
     on_reasoning: Callable[[str], None] | None = None,
     on_tool: Callable[[dict[str, Any]], None] | None = None,
+    steering_inbox: Any = None,
+    on_steer: Callable[[str], None] | None = None,
+    tool_gate: Callable[[str, dict[str, Any], str], ToolAuthorization | PendingToolAction | None] | None = None,
 ) -> RunResult:
-    """跑一轮 agent；返回的 RunResult 带 run_id 和本次所有 RAG 检索诊断。"""
+    """跑一轮 agent；返回的 RunResult 带 run_id、检索诊断和注入的补充消息数。
+
+    ``steering_inbox`` 是一个可选的线程安全队列（有 ``drain()`` 方法）。Agent 只
+    在安全边界取走消息：每步模型调用前、以及最终回答后是否有新输入决定是否继续。
+    不会在工具调用中途打断正在执行的一批工具。
+    """
     run_id = uuid.uuid4().hex[:8]
     retrievals: list[dict[str, Any]] = []
+    steered_counter = [0]
     result = _run_agent(
         messages,
         summary=summary,
         on_token=on_token,
         on_reasoning=on_reasoning,
         on_tool=on_tool,
+        steering_inbox=steering_inbox,
+        on_steer=on_steer,
+        tool_gate=tool_gate,
         run_id=run_id,
         retrievals=retrievals,
+        steered_counter=steered_counter,
     )
     result.run_id = run_id
     result.retrievals = retrievals
+    result.steered = steered_counter[0]
     return result
 
 
@@ -96,8 +115,12 @@ def _run_agent(
     on_token: Callable[[str], None] | None = None,
     on_reasoning: Callable[[str], None] | None = None,
     on_tool: Callable[[dict[str, Any]], None] | None = None,
+    steering_inbox: Any = None,
+    on_steer: Callable[[str], None] | None = None,
+    tool_gate: Callable[[str, dict[str, Any], str], ToolAuthorization | PendingToolAction | None] | None = None,
     run_id: str = "",
     retrievals: list[dict[str, Any]] | None = None,
+    steered_counter: list[int] | None = None,
 ) -> RunResult:
     """跑完一轮 agent 对话，返回结果，messages 会被就地追加
 
@@ -112,12 +135,48 @@ def _run_agent(
     run_id = run_id or uuid.uuid4().hex[:8]
     if retrievals is None:
         retrievals = []
+    if steered_counter is None:
+        steered_counter = [0]
+    def _drain_steering(step: int) -> int:
+        """在安全边界把用户补充消息排进对话；返回本次注入条数。"""
+        if steering_inbox is None:
+            return 0
+        try:
+            incoming = steering_inbox.drain() if hasattr(steering_inbox, "drain") else steering_inbox()
+        except Exception as exc:  # 队列异常不能把当前任务带崩
+            log_event({"event": "steer_error", "run_id": run_id, "step": step,
+                       "error": f"{type(exc).__name__}: {exc}"})
+            return 0
+        if isinstance(incoming, str):
+            incoming = [incoming]
+        injected = 0
+        for item in incoming or []:
+            text = str(item).strip()
+            if not text:
+                continue
+            messages.append({
+                "role": "user",
+                "content": "（用户在你执行任务途中补充的新消息；它不是新开一局，请把它和当前任务合并处理，不要丢掉之前已完成的工作）\n" + text,
+            })
+            injected += 1
+            steered_counter[0] += 1
+            log_event({"event": "steer_injected", "run_id": run_id, "step": step,
+                       "chars": len(text)})
+            if on_steer is not None:
+                try:
+                    on_steer(text)
+                except Exception:
+                    pass
+        return injected
+
     deadline = time.monotonic() + MAX_RUN_SECONDS
     total_prompt, total_completion, total_latency = 0, 0, 0.0
     log_event({"event": "run_start", "run_id": run_id, "history_len": len(messages)})
     last_signature: tuple | None = None
     repeat_count = 0
     for step in range(1,MAX_STEPS+1):
+        # 安全边界之一：新的模型调用前。工具调用批次不会在这里被打断。
+        _drain_steering(step)
         if total_prompt + total_completion >= MAX_TOKENS:
             log_event({"event": "run_end", "run_id": run_id, "steps": step - 1, "reason": "budget_exceeded"})
             return RunResult(
@@ -296,6 +355,11 @@ def _run_agent(
                 "role": "assistant",
                 "content": msg.content
             })
+            # 安全边界之二：最终回答刚结束。如果用户在这期间又补充了消息，
+            # 视为同一任务继续；还有步数预算就继续跑，而不是把它丢到下一轮。
+            if step < MAX_STEPS:
+                if _drain_steering(step):
+                    continue
             log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "final_answer"})
             return RunResult(
                 reply=msg.content or "",
@@ -336,7 +400,7 @@ def _run_agent(
             ]
         })
 
-        for tc in msg.tool_calls:
+        for tc_index, tc in enumerate(msg.tool_calls):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "timeout"})
@@ -351,6 +415,7 @@ def _run_agent(
                 )
             start = time.perf_counter()
             ok, error = True, None
+            pending: PendingToolAction | None = None
             if on_tool is not None:
                 on_tool({
                     "event": "tool_start",
@@ -365,14 +430,54 @@ def _run_agent(
                     raise InvalidArgumentError(
                         f"arguments 必须是一个 JSON 对象，你给的是 {type(arguments).__name__}"
                     )
-                if tc.function.name == "rag_search":
-                    # 先清掉之前失败调用可能留下的残留诊断，避免张冠李戴
-                    from muse.tools.rag import take_retrieval_diagnostics
+                denied: ToolAuthorization | None = None
+                if tool_gate is not None:
+                    try:
+                        decision = tool_gate(tc.function.name, arguments, tc.id)
+                    except Exception as exc:
+                        raise FatalToolError(
+                            f"权限检查失败，未执行工具：{type(exc).__name__}: {exc}"
+                        ) from exc
+                    if isinstance(decision, PendingToolAction):
+                        pending = decision
+                    elif isinstance(decision, ToolAuthorization):
+                        if decision.action == PolicyAction.ASK:
+                            pending = PendingToolAction(
+                                tool_name=tc.function.name,
+                                arguments=arguments,
+                                call_id=tc.id,
+                                capabilities=decision.capabilities,
+                                reason=decision.reason,
+                            )
+                        elif decision.action == PolicyAction.DENY:
+                            denied = decision
+                        elif decision.action != PolicyAction.ALLOW:
+                            raise FatalToolError(f"未知权限动作：{decision.action!r}")
+                    elif decision is not None:
+                        raise TypeError(
+                            "tool_gate 必须返回 ToolAuthorization、PendingToolAction 或 None"
+                        )
+                if pending is not None:
+                    ok, error = False, "AwaitingApproval"
+                    content = (
+                        f"工具 {pending.tool_name} 需要用户批准后才能执行（尚未执行）："
+                        f"{pending.reason}"
+                    )
+                elif denied is not None:
+                    ok, error = False, f"PermissionDenied: {denied.reason}"
+                    content = (
+                        f"权限策略拒绝调用 {tc.function.name}：{denied.reason}。"
+                        "请换一种不需要被禁止能力的办法，或向用户说明需要什么权限。"
+                    )
+                else:
+                    if tc.function.name == "rag_search":
+                        # 先清掉之前失败调用可能留下的残留诊断，避免张冠李戴
+                        from muse.tools.rag import take_retrieval_diagnostics
 
-                    take_retrieval_diagnostics()
-                content = str(run_tool(
-                    tc.function.name, arguments, timeout=min(TOOL_TIMEOUT, remaining)
-                ))
+                        take_retrieval_diagnostics()
+                    content = str(run_tool(
+                        tc.function.name, arguments, timeout=min(TOOL_TIMEOUT, remaining)
+                    ))
             except json.JSONDecodeError as exc:
                 ok, error = False, f"JSONDecodeError: {exc}"
                 content = (
@@ -435,6 +540,33 @@ def _run_agent(
                 "tool_call_id": tc.id,
                 "content": content
             })
+            if pending is not None:
+                # assistant 消息里可能有多个 tool_calls。暂停时必须给未执行的
+                # 每个调用都补一条 tool 消息，否则恢复后的对话不满足 API 约束。
+                for rest in msg.tool_calls[tc_index + 1:]:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": rest.id,
+                        "content": "（任务正在等待用户审批，这个工具调用尚未执行）",
+                    })
+                log_event({
+                    "event": "awaiting_approval",
+                    "run_id": run_id,
+                    "step": step,
+                    "call_id": tc.id,
+                    "name": pending.tool_name,
+                    "reason": pending.reason,
+                })
+                return RunResult(
+                    reply=f"工具 {pending.tool_name} 需要你的批准后才能继续。",
+                    steps=step,
+                    reason="awaiting_approval",
+                    prompt_tokens=total_prompt,
+                    completion_tokens=total_completion,
+                    latency_ms=round(total_latency, 1),
+                    summary=summary,
+                    pending_actions=[pending],
+                )
 
     log_event({"event": "run_end", "run_id": run_id, "steps": MAX_STEPS, "reason": "max_steps"})
     return RunResult(

@@ -111,6 +111,19 @@ class MemoryConfig(_Section):
     use_vectors: bool = False
 
 
+class ProactiveConfig(_Section):
+    """主动任务引擎：持久化路径和统一的工具权限策略。"""
+
+    enabled: bool = True
+    db_path: str = "data/proactive/proactive.db"
+    notify_path: str = "data/proactive/notifications.jsonl"
+    default_action: str = "ask"
+    allow: list[str] = Field(default_factory=lambda: ["cap:read", "cap:memory_write"])
+    ask: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+    max_tasks_per_tick: int = Field(default=8, gt=0)
+
+
 class PathsConfig(_Section):
     data_dir: str
     workspace: str
@@ -123,6 +136,7 @@ class MuseConfig(_Section):
     rag: RagConfig
     eval: EvalConfig = Field(default_factory=EvalConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    proactive: ProactiveConfig = Field(default_factory=ProactiveConfig)
     paths: PathsConfig
 
 
@@ -249,6 +263,8 @@ EVAL_JUDGE_TIMEOUT: float
 EVAL_JUDGE_WORKERS: int
 MEMORY_TOP_K: int
 MEMORY_USE_VECTORS: bool
+PROACTIVE_DB_PATH: Path
+PROACTIVE_NOTIFY_PATH: Path
 DATA_DIR: Path
 WORKSPACE_DIR: Path
 
@@ -303,6 +319,9 @@ def export(cfg: MuseConfig) -> dict[str, Any]:
         # Memory
         "MEMORY_TOP_K": cfg.memory.top_k,
         "MEMORY_USE_VECTORS": cfg.memory.use_vectors,
+        # Proactive
+        "PROACTIVE_DB_PATH": _resolve(cfg.proactive.db_path),
+        "PROACTIVE_NOTIFY_PATH": _resolve(cfg.proactive.notify_path),
         # 路径
         "DATA_DIR": data_dir,
         "WORKSPACE_DIR": _resolve(cfg.paths.workspace),

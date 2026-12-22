@@ -9,7 +9,10 @@
 - subject       主题键（可空）；同一 scope + subject 的新值会取代旧 active 值
 - importance    重要度 1~5
 - confidence    置信度 0~1
-- status        active（生效）/ superseded（被新值取代）/ expired（遗忘）
+- evidence      来源证据：支撑这条记忆的用户原话/上下文摘录（可空）
+- expires_at    过期时间（ISO-8601 UTC）；为空表示不过期，到期后不再召回
+- access_count  被召回次数（冷热分析/整理用）
+- status        active / superseded（被新值取代）/ expired（遗忘或到期）/ invalidated（证据失效）
 - superseded_by 被哪条记忆取代（仅 superseded 时有值）
 - source        来源：tool:remember / import / user ...
 - created_at    首次写入时间（ISO-8601 UTC）
@@ -35,6 +38,7 @@ CATEGORY_ALIASES: dict[str, str] = {
     "event": "事件 经历",
     "task": "任务 目标 计划",
     "procedure": "做法 方法 流程 技能",
+    "reflection": "反思 总结 洞察",
 }
 
 PROFILE_CATEGORIES = ("profile", "preference")
@@ -42,6 +46,8 @@ PROFILE_CATEGORIES = ("profile", "preference")
 STATUS_ACTIVE = "active"
 STATUS_SUPERSEDED = "superseded"
 STATUS_EXPIRED = "expired"
+STATUS_INVALIDATED = "invalidated"
+STATUS_DISPUTED = "disputed"
 
 
 def now_iso() -> str:
@@ -63,6 +69,9 @@ class MemoryItem:
     subject: str | None = None
     importance: int = 3
     confidence: float = 0.8
+    evidence: str = ""
+    expires_at: str | None = None
+    access_count: int = 0
     status: str = STATUS_ACTIVE
     superseded_by: str | None = None
     source: str = "chat"
@@ -71,6 +80,12 @@ class MemoryItem:
     last_used_at: str | None = None
     keywords: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
+    # v4 fields (appended for positional compatibility with v3 callers)
+    kind: str = ""
+    subject_key: str | None = None
+    valid_from: str | None = None
+    valid_to: str | None = None
+    sensitivity: str = "normal"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -105,6 +120,7 @@ class MemoryStore(Protocol):
         include_inactive: bool = False,
         scope: str | None = None,
         category: str | None = None,
+        kind: str | None = None,
     ) -> list[MemoryItem]: ...
 
     def add(self, item: MemoryItem) -> None: ...
