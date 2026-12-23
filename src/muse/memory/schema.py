@@ -1,16 +1,15 @@
-"""v4 memory schema fragments.
+"""记忆系统的扩展表结构契约。
 
-Kept separate from the store implementation so a different storage backend can
-reuse the same table contract, and later migrations can append to the ordered
-column map instead of burying DDL inside service code.
+单独放在这里，便于其他存储后端复用同一份表契约；以后增加迁移时，只需在
+有序字段表中追加，而不是把 DDL 埋进业务服务代码。
 """
 
 from __future__ import annotations
 
 
-# Appended to memory_items in this order. Existing rows receive safe defaults;
-# v4 code always writes kind explicitly.
-V4_ITEM_COLUMNS: dict[str, str] = {
+# 按这个顺序追加到 memory_items；已有行会安全地拿到默认值，
+# 新代码总是显式写入 kind。
+ITEM_COLUMNS: dict[str, str] = {
     "kind": "TEXT NOT NULL DEFAULT ''",
     "subject_key": "TEXT",
     "valid_from": "TEXT",
@@ -19,7 +18,7 @@ V4_ITEM_COLUMNS: dict[str, str] = {
 }
 
 
-V4_INDEX_SQL = """
+INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_memory_scope_kind
     ON memory_items(scope, kind, status);
 CREATE INDEX IF NOT EXISTS idx_memory_subject_key
@@ -27,7 +26,7 @@ CREATE INDEX IF NOT EXISTS idx_memory_subject_key
 """
 
 
-V4_TABLES_SQL = """
+TABLES_SQL = """
 CREATE TABLE IF NOT EXISTS episodes (
     id           TEXT PRIMARY KEY,
     scope        TEXT NOT NULL,
@@ -123,4 +122,34 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_dedupe
     ON memory_jobs(scope, dedupe_key) WHERE dedupe_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_due
     ON memory_jobs(status, run_after, created_at);
+
+-- 抽取器或反思器提出的每个候选都必须可审计，即使 MemoryService 拒绝了它。
+-- 记录以 (job_id, candidate_index) 为键，重试同一个任务时更新原行，不会重复插入。
+CREATE TABLE IF NOT EXISTS memory_candidates (
+    id                TEXT PRIMARY KEY,
+    job_id            TEXT NOT NULL,
+    scope             TEXT NOT NULL,
+    episode_id        TEXT,
+    candidate_index   INTEGER NOT NULL,
+    kind              TEXT NOT NULL,
+    content           TEXT NOT NULL,
+    subject_key       TEXT,
+    importance        INTEGER,
+    confidence        REAL,
+    evidence_json     TEXT NOT NULL DEFAULT '[]',
+    status            TEXT NOT NULL,
+    memory_id         TEXT,
+    reason            TEXT,
+    model             TEXT NOT NULL DEFAULT '',
+    prompt_version    TEXT NOT NULL DEFAULT '',
+    schema_version    TEXT NOT NULL DEFAULT '',
+    extractor_version TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL,
+    UNIQUE(job_id, candidate_index)
+);
+CREATE INDEX IF NOT EXISTS idx_candidates_job
+    ON memory_candidates(job_id, candidate_index);
+CREATE INDEX IF NOT EXISTS idx_candidates_scope_status
+    ON memory_candidates(scope, status, updated_at);
 """

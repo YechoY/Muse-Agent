@@ -39,7 +39,7 @@ def schedule_memory_followup(
     memory_store: MemoryStore | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """为一条 active 记忆安排一次 once 任务。
+    """为一条 active 记忆安排一次一次性任务。
 
     相同 ``memory_id + at`` 重复调用返回已有任务，不重复创建 Goal/Task。
     主动任务的实际执行仍受主动层的能力策略与审批约束。

@@ -53,11 +53,14 @@ def index_memories(
     scope: str = "default",
     force: bool = False,
 ) -> int:
-    """为 active 记忆写入向量（同一 model 已存在则跳过，除非 force）"""
+    """为 active 且 sensitivity=normal 的记忆写入向量（同一 model 已存在则跳过，除非 force）。
+
+    ``private`` / ``local_only`` 默认永远不会发送给云端 embedding 客户端。
+    """
     store = store or get_store()
     embedder = embedder or current_embedder()
     model = getattr(embedder, "model", "default")
-    items = store.list(scope=scope)
+    items = [m for m in store.list(scope=scope) if (m.sensitivity or "normal") == "normal"]
     todo = [m for m in items if force or store.get_embedding(m.id, model) is None]
     if not todo:
         return 0

@@ -41,7 +41,7 @@ def _memory_embedder():
     try:
         import muse.config as cfg
 
-        if not getattr(cfg, "MEMORY_USE_VECTORS", False):
+        if not cfg.CONFIG.memory.use_vectors:
             return None
         from muse.memory.vectors import current_embedder
 

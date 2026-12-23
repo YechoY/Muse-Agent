@@ -6,7 +6,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.13-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-237%20passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-265%20passed-brightgreen)
 
 <!-- TODO: 录一段真实对话后替换为 ![demo](docs/images/demo.png) -->
 
@@ -23,9 +23,10 @@
 | Harness 行为合约（10 条故障注入，脚本模型） | **10/10**（确定性回归；不是模型能力分数） |
 | 主动任务行为合约（9 条确定性场景，脚本 runner） | **9/9**；未批准副作用 0 / 拒绝后副作用 0 / 崩溃自动重跑 0 / 重复执行 0 |
 | 记忆回流最小纵切（11 项确定性检查） | **11/11**；重启召回 / 纠正取代 / 导出 / 快照回滚 / 遗忘 / 记忆→主动跟进幂等 |
-| 单元测试 | **237 passed** |
+| 记忆抽取质量（28 个自建留出场景，deepseek-flash，两轮） | 必需记忆 **26/26**、精确 case **28/28**、陷阱泄漏 **0**、证据可核对率 **100%**、错误 **0** |
+| 单元测试 | **265 passed** |
 
-数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库），评测数据与语料在 `data/`（不入库，需本地准备）。全部评测集为自建；RAG 新 30 条是首跑前拟题、未参与调参的留出集，其余没有 held-out 划分；没有第三方复核，证明的是管线行为，不代表通用能力。检索消融里 RRF 混合反而低于纯向量（31/40 vs 35/40），这个反例如实保留在文档里。SAG2-inspired 扩展只是用 rerank 分代理 decision model 的简化复刻，不是官方 SAG2/Jev，在留出集没有超过同轮稀疏基线，也未超过默认混合链，因此没有接入默认检索。
+数字的**口径、任务分布、裁判模型与复现命令**见 [docs/eval.md](docs/eval.md)；原始报告在 `reports/`（不入库），评测数据与语料在 `data/`（不入库，需本地准备）。全部评测集为自建；RAG 新 30 条与记忆抽取 28 个场景都是首跑前写好的内部留出集，其余没有 held-out 划分；没有第三方复核，证明的是管线行为与当前配置下的一次性结果，不代表通用能力。检索消融里 RRF 混合反而低于纯向量（31/40 vs 35/40），这个反例如实保留在文档里。SAG2-inspired 扩展只是用 rerank 分代理 decision model 的简化复刻，不是官方 SAG2/Jev，在留出集没有超过同轮稀疏基线，也未超过默认混合链，因此没有接入默认检索。
 
 ## 它做了什么
 
@@ -33,10 +34,10 @@
 - **运行中可补充**：CLI 在 Agent 跑任务时仍能打字；后台输入线程把新消息放进线程安全队列，循环在**下一次模型调用的安全边界**把补充合并进同一任务并继续，不丢已完成步骤、不另开一局。工具执行中不会强杀；普通消息在下一个边界生效
 - **主动任务（v1）**：`Goal → Task → Trigger → Tick`，SQLite 持久化状态机（待执行/运行中/待审批/阻塞/完成/取消），单次/间隔/条件三类触发器；重复执行保护、最大运行次数、崩溃孤儿任务不自动重跑；副作用工具先过能力策略并进入审批收件箱，批准后只执行一次（执行中崩溃标为 `uncertain`）
 - **记忆可读、可回滚、可变成任务（v4 最小纵切）**：Markdown/JSONL 可读导出保留证据与审计历史；整库或 scope 级 JSON 快照可回滚并重建 FTS 索引；`memory_followup` 把一条 active 记忆排成一次性主动任务，幂等、持久化，执行仍走原有策略与审批
-- **记忆 v4 第一批（Episode → 证据 → 冲突/纠正 → 失效传播）**：CLI 会话逐条落入只追加的 Episode，原文可回查；记忆须附当前 scope 内可核对的原文证据；同主题权威新值取代旧值并留版本，非权威冲突进入 `disputed` 且不静默选边，用户确认后解决；纠正生成新版本，遗忘/到期沿 `derived_from` 递归失效；Episode 封存入队确定性作业，为后续异步抽取留出扩展点
+- **记忆 v4（Episode → 证据 → 冲突/纠正 → 失效传播 → 异步抽取）**：CLI 会话逐条落入只追加的 Episode，原文可回查；记忆须附当前 scope 内可核对的原文证据；同主题权威新值取代旧值并留版本，非权威冲突进入 `disputed` 且不静默选边，用户确认后解决；纠正生成新版本，遗忘/到期沿 `derived_from` 递归失效；封存的 Episode 入 SQLite 作业队列，`MemoryExtractor` 只产带出处的候选，`MemoryWorker` 在租约保护下经 `MemoryService` 统一校验写入，每个候选的 added/rejected/… 状态落审计表。CLI 启动时后台有界追赶、退出封存后再推进一轮，`muse-memory-worker` 可手动推进，不依赖每日定时；模型面提供 8 个 v4 记忆工具，`memory_search` 同时查长期记忆与 `episode_messages` 原文并支持类型/时间过滤；system prompt 与 `memory_search` 都走 v4 读取装配：常驻画像 + 按需召回、证据与激活排序、字符预算、冲突单列提示；默认只注入 normal，private/local_only 不进入默认上下文。v4 的证据/链接/槽位查询集中在 `repository.py`，`service.py` 只留业务校验、冲突规则与事务；结构回归阻止原始 SQL 回流到服务层
 - **插件系统**：扫描 `plugins/<name>/plugin.yaml` 自动发现，单插件失败只记错误、不影响启动
 - **MCP**：客户端做成普通插件（`plugins/mcp_client`），加一条配置接入任意 stdio server，工具自动以 `<server>__<tool>` 注册
-- **长期记忆（v3）**：SQLite（WAL + 事务）+ FTS5/BM25 召回；每条带 `evidence` 证据、`confidence` 与可选 `ttl_days`；同 `subject` 新值取代旧值但保留旧证据与 `memory_history`；反思必须引用当前生效的记忆 id，遗忘/到期会让依赖它的反思递归 `invalidated`；有 `memory_get`/`memory_reflect`/`memory_consolidate` 体检工具
+- **长期记忆的语义模型（v3 起）**：SQLite（WAL + 事务）+ FTS5/BM25 召回；每条带证据、`confidence` 与可选 `ttl_days`；同主题新值取代旧值但保留旧证据与 `memory_history`；反思必须引用当前生效的记忆 id，遗忘/到期会让依赖它的反思递归 `invalidated`；`memory_reflect`/`memory_consolidate` 继续提供反思与体检入口
 - **混合检索**：BM25 + 向量召回 → RRF 融合 → rerank → 相关性阈值拒答，回答强制 `[片段N]` 引用
 - **评测**：Agent / RAG / 记忆 / 故障注入四类自建评测；RAGAS 五指标 + 失败归因、RAG 四档检索消融、SAG2-inspired 稀疏扩展对照（探索）；运行中插话、v3 记忆冲突/到期/反思传播由 pytest 确定性回归覆盖；另有记忆回流最小纵切的 11 项确定性检查（重启→纠正→回滚→遗忘→跟进）
 - **主动行为评测**：9 条确定性场景覆盖未来触发/幂等/间隔上限/条件门/审批/拒绝/崩溃恢复/阻塞重试；指标与逐项检查写入 `reports/proactive_*.json`
@@ -137,10 +138,10 @@ plugins/         插件（weather: 天气查询；mcp_client: 连接外部 stdio
 src/muse/
   app/           入口（main、插件 CLI）
   core/          Agent 循环、上下文、消息、工具注册、运行中补充队列（steering）
-  memory/       记忆：契约、SQLite 存储、写入管线、反思/体检、召回、可选向量
+  memory/       记忆：契约、SQLite 存储/数据访问层、写入服务、反思/体检、召回、可选向量
   proactive/    主动任务：Goal/Task 模型、SQLite 状态机、触发注册表、权限策略、Agent runner、通知器
   providers/     LLM 客户端
-  tools/         内置工具（文件读写/编辑/glob/search、时间、9 个记忆工具、RAG 工具）
+  tools/         内置工具（文件读写/编辑/glob/search、时间、8 个记忆工具、RAG 工具）
   rag/           语料入库、混合检索、重排、引用
   jieba_env.py   jieba 缓存目录（data/cache/jieba）与日志的统一配置
   persona/       人格与系统提示词组装
@@ -150,7 +151,7 @@ data/
   corpus/        原始语料（txt）
   eval/          固定评测集
   memory/ sessions/ traces/ workspace/ rag/chroma/   运行时数据
-tests/           pytest 测试（237 条，`uv run pytest -q`）
+tests/           pytest 测试（265 条，`uv run pytest -q`）
 ```
 
 ## RAG 使用
@@ -266,6 +267,15 @@ uv run python -m muse.eval.memory_loop --no-report
 
 **11/11** 项检查通过，覆盖：写入→快照→重开 SQLite 召回；同 `subject` 纠正取代；提示词只带当前值；Markdown/JSONL 导出保留状态与 history；快照回滚恢复当前事实、审计历史与 FTS；回滚后遗忘传播；记忆→一次性主动跟进、幂等不重复建任务。这是不调用 LLM 的管线回归，不是模型能力分数。
 
+### 记忆抽取质量（真实 LLM，内部留出集）
+
+```bash
+uv run python -m muse.eval.memory_extract
+uv run python -m muse.eval.memory_extract --limit 3 --no-report   # 小样本试跑
+```
+
+28 个先标注再首跑的场景 / 26 条必需记忆、29–31 条允许但非必需的候选；真实 `deepseek-flash` 两轮都命中 **26/26**、精确 case **28/28**、陷阱泄漏 **0**、证据可核对率 **100%**、错误 **0**。首轮 28 次调用共 17,680 tokens、44.3 秒；候选数在 29 与 31 之间波动（允许的多提取，不是错）。这验证了当前抽取器在**这批内部场景**上可用，但 100% 顶部效应说明还需要更难、更多来源的盲测，不能外推为线上准确率；评测只测“候选抽取”，不代替写入后的冲突/遗忘行为回归。
+
 ## 插件
 
 ```bash
@@ -309,6 +319,9 @@ python -m muse.eval.memory
 # 记忆回流最小纵切（不联网、不花 token）
 python -m muse.eval.memory_loop --no-report
 
+# 手动推进到期的记忆任务（默认使用配置的 data/memory/memory.db）
+python -m muse.memory.worker --max-jobs 1
+
 # 可选：开启向量融合（config/muse.yaml 的 memory.use_vectors: true）后建索引
 python -m muse.memory.vectors index        # 只补没有向量的 active 记忆
 python -m muse.memory.vectors index --force
@@ -320,12 +333,14 @@ python -m muse.memory.portable snapshot list
 python -m muse.memory.portable snapshot restore <快照.json> --yes
 ```
 
-- 数据在 `data/memory/memory.db`（运行时数据，不入库）；模型工具为 `remember` / `memory_recall` / `memory_get` / `memory_list` / `memory_update` / `memory_forget` / `memory_reflect` / `memory_consolidate` / `memory_followup`
-- 每条记忆有稳定 `id`、单值主题键 `subject`、重要度 `importance`、置信度 `confidence`、**证据 `evidence`**、可选过期时间 `expires_at`、召回计数 `access_count` 与 `status`（`active` / `superseded` / `expired` / `invalidated`）；写入/取代/遗忘/到期/失效都写 `memory_history`
-- 同 `subject` 的新值会取代旧值但不删证据；`ttl_days>0` 的临时信息到期自动不再召回；`memory_reflect(content, evidence_ids=...)` 只允许基于当前 active 记忆写反思，之后任一依据被遗忘/过期，该反思及其下游递归 `invalidated`；`memory_consolidate` 结算到期、清理缺失依据的孤儿反思并返回证据覆盖率/待复核摘要
+- 数据在 `data/memory/memory.db`（运行时数据，不入库）；模型工具为 `memory_search` / `memory_get` / `memory_remember` / `memory_correct` / `memory_forget` / `memory_reflect` / `memory_consolidate` / `memory_followup`。旧的 v3 工具名已从模型面移除
+- 每条记忆有稳定 `id`、`kind`、单值主题键 `subject_key`、重要度、置信度、**证据链**、有效期、召回计数，以及 `active` / `disputed` / `superseded` / `expired` / `invalidated` 状态；原始 Episode 只增不改，写入/取代/争议/纠正/遗忘都留审计
+- `memory_search` 可同时查找语义记忆与原始对话（`kind=episode` 只查原文，`time_range` 可按时间过滤），`memory_get` 能看完整证据、链接、历史和 Episode 时间线；`memory_remember` 只接受当前用户原话作证据，`memory_correct` 写新版本而不是原地覆写；`memory_forget` 只软遗忘，不删 Episode 原文。`ttl_days>0` 的临时信息到期自动不再召回，遗忘/到期会沿 `derived_from` 让依赖它的洞见递归 `invalidated`；`memory_consolidate` 结算到期并返回生效/争议数量、抽取作业状态，不会自行编造总结
 - 当前默认只用 FTS5/BM25 召回（中文 jieba 分词 + 二元组/单字兜底）；`memory.use_vectors` 打开后与 RAG 共用 embedding 配置做 RRF 融合
 - `memory_followup(memory_id, at)` 只接受 active 记忆与未来时间；同一记忆+同一时间只会创建一次任务，到点后仍由 `muse-proactive tick` 通过策略和审批执行，不是即时执行
 - 快照保存记忆与审计历史，不保存派生向量；`snapshot restore --yes` 恢复所选范围（默认整库）前会先清除该范围内的当前行，因此它是回滚工具而不是合并工具
+- v4 的模型抽取只产候选：`muse-memory-worker`（或 `muse` 启动/退出的有界 drain）消费 `extract_episode` 作业，先校验封存原文的 hash，再逐条经过 `MemoryService` 校验证据、去重、取代或争议判定；每个候选的写入结果在 `memory_candidates` 可查。`muse --no-memory-worker` 关闭 CLI 自动推进；worker 不是常驻守护进程，失败重试采用租约与退避（`retry_after_seconds × attempts`）
+- 读取侧：system prompt 的 `build_memory_prompt` 与 `memory_search` 共用 `assemble_memory_context`。常驻只取 `identity/preference` 且 `importance>=4` 的稳定画像；相关记忆按 FTS/词面、可选向量、激活分与证据强度竞争（激活分参考重要度、置信度、近因、访问次数、证据数与争议状态），按 `context_max_chars` 逐行装入并用 `dropped` 记录未入选；`disputed` 不混入正常结果，单独最多取 `min(top_k, 4)` 条并要求先向用户澄清。默认只允许 `sensitivity=normal`，`private/local_only` 不进入默认上下文，也不发送给云端 embedding；显式允许其他敏感级别只能由调用方能力开启，prompt 不能开启
 
 ### 配置分层（记忆相关）
 
@@ -333,14 +348,21 @@ python -m muse.memory.portable snapshot restore <快照.json> --yes
 | --- | --- | --- |
 | `memory.top_k` | `config/muse.yaml` | 8（每轮按需召回条数，不含常驻画像） |
 | `memory.use_vectors` | `config/muse.yaml` | false |
-| 环境变量覆盖 | `MEMORY_TOP_K` / `MEMORY_USE_VECTORS` / `MUSE_MEMORY_FILE` / `MUSE_MEMORY_SNAPSHOT_DIR` | 可选 |
+| `memory.context_max_chars` | `config/muse.yaml` | 2400（长期记忆注入的字符预算） |
+| `memory.pinned_top_n` | `config/muse.yaml` | 5（常驻画像上限，不占按需召回额度） |
+| `memory.recall.*` | `config/muse.yaml` | 常驻画像规则、可读敏感级、FTS 候选数；`activation.*` / `relevance.*` / `ranking.*` 分别放激活分、相关性分与总分权重/冲突配额 |
+| `memory.extractor.*` | `config/muse.yaml` | LLM 候选抽取模型（留空跟随 `llm.model`）与内容/消息/提示字符上限 |
+| `memory.worker.*` | `config/muse.yaml` | 任务租约 300 秒、退避基数 60 秒、默认每次 drain 20 条 |
+| 环境变量覆盖 | `MEMORY_TOP_K` / `MEMORY_USE_VECTORS` / `MEMORY_CONTEXT_MAX_CHARS` / `MEMORY_PINNED_TOP_N` / `MUSE_MEMORY_FILE` / `MUSE_MEMORY_SNAPSHOT_DIR` | 可选 |
+
+读取、抽取与 worker 的阈值统一从 `muse.config.CONFIG.memory` 读取，不再把权重散成各模块常量；四个旧环境变量继续覆盖 `memory` 顶层字段，嵌套阈值直接改 YAML。
 
 ### 记忆设计的边界
 
-- 事实提取目前由模型在对话中主动调 `remember` 完成；从对话自动抽取候选、LLM 语义矛盾检测是预留方向，尚未接入每轮对话；`memory_consolidate` 是确定性的到期结算/体检，不是 LLM 总结
-- 衰减/冷热排序、知识图谱、时间线问答、跨设备同步没有做，理由见设计文档；v3 不迁移 v2 旧库
-- 目前落地的是 v4 的第一批（Episode 原文、可核对证据、争议/纠正、失效传播、作业队列；另含导出/快照/跟进纵切）；自动抽取 worker、关系/自我投影、程序记忆与按类型召回尚未实现
-- 记忆评测里的 47 条 / 21 查询是手工构造集，只证明管线行为；v3 的新增行为由 `tests/test_memory_v3.py` 覆盖
+- 事实写入有两条路：模型可在对话中主动调 `memory_remember`；CLI 会话封存后也会由 `MemoryExtractor` 异步产候选，但候选必须经过 `MemoryService` 的证据/冲突校验才会生效。自动抽取目前只在启动、退出或手动 `muse-memory-worker` 时推进（不保证每轮立即完成）；`memory_consolidate` 是确定性的到期结算/体检，不是 LLM 总结
+- 不做主观衰减/按遗忘概率删记忆、知识图谱、时间线问答、跨设备同步；早期 `memory_items` 缺列时只会非破坏性补列（不重写旧行），不保证兼容 v2 数据模型
+- 目前落地的是 v4 的 Episode、证据链、争议/纠正、失效传播、持久化作业队列、LLM extractor、事件驱动 worker 与候选审计（另含导出/快照/跟进纵切），以及 8 个 v4 记忆工具面（含 `search_episodes` 原文检索）、类型化常驻 + 按需召回、字符预算、冲突提示与默认隐私过滤；关系/自我投影、程序记忆、完整六变量衰减排序、按类型配额与渐进披露、真实模型抽取质量、LLM 语义冲突与行为留出评测尚未实现
+- 记忆评测里的 47 条 / 21 查询是手工构造集，只证明管线行为；生命周期与 v4 工具契约由 `tests/test_memory_lifecycle.py`、`tests/test_memory_integrity.py`、`tests/test_memory_recall_context.py` 与 `tests/test_memory_v4_tools.py` 覆盖
 
 ## 已知限制
 

@@ -25,7 +25,7 @@ from typing import Any, Iterator
 
 from muse.config import DATA_DIR
 from muse.memory.models import MemoryItem, MemoryStore
-from muse.memory.v4_schema import V4_INDEX_SQL, V4_ITEM_COLUMNS, V4_TABLES_SQL
+from muse.memory.schema import INDEX_SQL, ITEM_COLUMNS, TABLES_SQL
 
 MEMORY_FILE = Path(os.getenv("MUSE_MEMORY_FILE") or DATA_DIR / "memory" / "memory.db")
 
@@ -47,6 +47,7 @@ class SqliteMemoryStore(MemoryStore):
 
     def _init_schema(self) -> None:
         with self._lock:
+            self._ensure_legacy_item_columns()
             self._conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS memory_items (
@@ -115,23 +116,49 @@ class SqliteMemoryStore(MemoryStore):
                 """
             )
             self._ensure_v4_columns()
-            self._conn.executescript(V4_INDEX_SQL + V4_TABLES_SQL)
+            self._conn.executescript(INDEX_SQL + TABLES_SQL)
             self._ensure_v4_job_queue()
             self._conn.execute("PRAGMA user_version=4")
             self._commit()
 
-    def _ensure_v4_columns(self) -> None:
-        """Additive migration for existing DBs; safe to call repeatedly."""
+    def _ensure_legacy_item_columns(self) -> None:
+        """补齐旧 memory_items 缺少的列，避免旧库在 CREATE INDEX 阶段崩溃。
+
+        v3/v4 的新库直接带齐这些列；只有历史库会走 ALTER TABLE。这里只加列、
+        不改写旧行，旧值由 ``kind_of`` / 空证据等兼容语义读取。
+        """
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_items'"
+        ).fetchone()
+        if exists is None:
+            return
         existing = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(memory_items)").fetchall()
         }
-        for name, ddl in V4_ITEM_COLUMNS.items():
+        required: dict[str, str] = {
+            "evidence": "TEXT NOT NULL DEFAULT ''",
+            "expires_at": "TEXT",
+            "access_count": "INTEGER NOT NULL DEFAULT 0",
+            **ITEM_COLUMNS,
+        }
+        for name, ddl in required.items():
+            if name not in existing:
+                self._conn.execute(f"ALTER TABLE memory_items ADD COLUMN {name} {ddl}")
+        self._commit()
+
+    def _ensure_v4_columns(self) -> None:
+        """给已有数据库补列；可反复调用。"""
+        existing = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(memory_items)").fetchall()
+        }
+        for name, ddl in ITEM_COLUMNS.items():
             if name not in existing:
                 self._conn.execute(f"ALTER TABLE memory_items ADD COLUMN {name} {ddl}")
 
     def _ensure_v4_job_queue(self) -> None:
-        """Add lease fields and scope-aware dedupe to an existing job table."""
+        """给旧任务表补租约字段与按 scope 的去重索引。"""
         existing = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(memory_jobs)").fetchall()

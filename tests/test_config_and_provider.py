@@ -79,6 +79,55 @@ def test_env_override_applies_to_yaml(monkeypatch: pytest.MonkeyPatch):
     c.reload_config()
 
 
+def test_memory_nested_config_loads_and_reload_refreshes_export(workdir: Path):
+    import muse.config as c
+
+    p = workdir / "memory.yaml"
+    p.write_text(
+        YAML_TEXT
+        + """
+memory:
+  top_k: 11
+  context_max_chars: 1800
+  recall:
+    pinned_min_importance: 3
+    activation:
+      recency_tau_days: 45
+    ranking:
+      disputed_top_k_cap: 2
+  extractor:
+    max_content_chars: 700
+  worker:
+    lease_seconds: 90
+    max_jobs: 5
+""",
+        encoding="utf-8",
+    )
+    try:
+        cfg = c.reload_config(p)
+        assert c.CONFIG is cfg
+        assert c.MEMORY_TOP_K == 11
+        assert c.MEMORY_CONTEXT_MAX_CHARS == 1800
+        assert cfg.memory.recall.pinned_min_importance == 3
+        assert cfg.memory.recall.activation.recency_tau_days == 45
+        assert cfg.memory.recall.ranking.disputed_top_k_cap == 2
+        assert cfg.memory.extractor.max_content_chars == 700
+        assert cfg.memory.worker.lease_seconds == 90
+        assert cfg.memory.worker.max_jobs == 5
+    finally:
+        c.reload_config(c.DEFAULT_CONFIG_FILE)
+
+
+def test_memory_nested_config_rejects_invalid_worker_lease(workdir: Path):
+    p = workdir / "bad-memory.yaml"
+    p.write_text(
+        YAML_TEXT + "\nmemory:\n  worker:\n    lease_seconds: 0\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="配置文件校验失败"):
+        load_config(p)
+
+
 def test_runtime_dirs_live_under_data():
     import muse.config as c
     from muse.core.memory import MEMORY_FILE

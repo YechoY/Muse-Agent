@@ -151,7 +151,7 @@ class TaskRunner(Protocol):
 ## 7. 复现与评测
 
 ```bash
-# 单元 + 集成 + CLI 回归（22 条主动任务相关测试，全量 237 条）
+# 单元 + 集成 + CLI 回归（22 条主动任务相关测试，全量 265 条）
 .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider
 
 # 9 条确定性行为合约；不联网、不花 token

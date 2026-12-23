@@ -4,7 +4,10 @@
 - store.py    SQLite 实现（memory_items / memory_history / memory_embeddings / FTS5）
 - tokenize.py 中文分词与 FTS 查询构造
 - pipeline.py 写入、更新、遗忘（事务 + 历史）
-- recall.py   常驻 profile + FTS5/BM25 按需召回（可选向量 RRF 融合）
+- recall.py   旧版召回与字符串入口
+- recall_assembly.py 类型感知的记忆装配（稳定画像 + 选择性召回 + 角色预算）
+- episodes.py / extractor.py / worker.py 事件原文、候选抽取与持久化任务
+- schema.py / service.py / jobs.py 扩展表契约、统一写入边界与任务租约
 - reflection.py 有依据的反思、记忆体检与整理
 """
 
@@ -63,11 +66,13 @@ from muse.memory.episodes import (
     Episode,
     EpisodeMessage,
     EpisodeRecorder,
+    EpisodeSearchHit,
     MemoryEvidence,
     MemoryLink,
     episode_content_hash,
     list_evidence,
     list_links,
+    search_episodes,
 )
 from muse.memory.jobs import (
     DEFAULT_LEASE_SECONDS,
@@ -81,6 +86,12 @@ from muse.memory.jobs import (
     list_jobs,
 )
 from muse.memory.service import EvidenceRef, MemoryService, MemoryWriteResult
+from muse.memory.recall_assembly import (
+    MemoryContext,
+    RecallCandidate,
+    assemble_memory_context,
+    recall_context,
+)
 
 __all__ = [
     "MemoryItem", "MemoryStore", "new_id", "now_iso",
@@ -97,8 +108,11 @@ __all__ = [
     "MEMORY_FILE", "SqliteMemoryStore", "get_store", "reset_default_store",
     "Episode", "EpisodeMessage", "EpisodeRecorder", "MemoryEvidence", "MemoryLink",
     "episode_content_hash", "list_evidence", "list_links",
+    "EpisodeSearchHit", "search_episodes",
     "MemoryJob", "enqueue_job", "get_job", "list_jobs", "claim_due_job",
     "finish_job", "fail_job",
     "DEFAULT_LEASE_SECONDS", "JobLeaseLostError",
     "EvidenceRef", "MemoryService", "MemoryWriteResult",
+    "MemoryContext", "RecallCandidate", "assemble_memory_context",
+    "recall_context",
 ]

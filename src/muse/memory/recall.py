@@ -1,4 +1,4 @@
-"""记忆召回策略（v2）。
+"""记忆召回策略（v2 基础层 + v4 装配入口）。
 
 1. 常驻 profile 块：category ∈ {profile, preference} 且 importance ≥ 4 的 top N
    （按 importance + 最近更新），每轮都注入 system prompt。
@@ -187,16 +187,31 @@ def build_memory_prompt(
     scope: str = "default",
     store: MemoryStore | None = None,
     embedder: Embedder | None = None,
+    max_chars: int | None = None,
+    pinned_limit: int | None = None,
+    allowed_sensitivities: Iterable[str] | None = None,
 ) -> str:
-    """拼出注入 system prompt 的记忆段：常驻 profile + 与当前输入相关的 top_k。"""
+    """拼出注入 system prompt 的记忆段。
+
+    实际装配已迁到 ``recall_assembly``（类型感知的稳定 pinned + 选择性相关召回 +
+    冲突显式展示 + 字符预算）。本函数保留原签名，旧调用方和旧评测不需要改。
+    下面的 ``recall_memories/recall_profile/recall_all`` 仍是 v3 排序实现，
+    供显式 legacy 查询与向量评测使用。
+    """
+    from muse.memory.recall_assembly import assemble_memory_context
+
+    # 保留旧 facade 的依赖注入约定：测试/调用方 monkeypatch 的是本模块的 get_store。
     store = store or get_store()
-    if top_k is None:
-        top_k = int(_config_value("MEMORY_TOP_K", DEFAULT_TOP_K))
-    profile = recall_profile(scope=scope, store=store)
-    recalled = recall_memories(
-        query, top_k=top_k, scope=scope, store=store, embedder=embedder, touch=False
-    )
-    return render_memories(merge_recall(profile, recalled))
+    return assemble_memory_context(
+        query,
+        top_k=top_k,
+        scope=scope,
+        store=store,
+        embedder=embedder,
+        max_chars=max_chars,
+        pinned_limit=pinned_limit,
+        allowed_sensitivities=allowed_sensitivities,
+    ).text
 
 
 def recall_all(

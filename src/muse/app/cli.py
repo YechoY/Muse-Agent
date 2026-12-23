@@ -263,6 +263,11 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="muse", description="Muse personal agent")
     parser.add_argument("--hide-thinking", action="store_true", help="不显示模型的思考过程")
     parser.add_argument("--no-smooth", action="store_true", help="关闭平滑输出，收到即打印")
+    parser.add_argument(
+        "--no-memory-worker",
+        action="store_true",
+        help="不自动处理待抽取的长期记忆任务",
+    )
     args = parser.parse_args(argv if argv is not None else sys.argv[1:])
 
     state = load_session()
@@ -282,6 +287,19 @@ def main(argv: list[str] | None = None) -> None:
     console.print(f"[dim]Muse 已启动 · 载入 {len(history)} 条历史{escape(tip)} · 输入 [bold]exit[/]/[bold]quit[/] 退出[/]")
     if sys.stdin.isatty():
         console.print(f"[dim]运行中可以直接输入新消息，我会在当前任务里继续处理（不必等回答结束）。[/]")
+
+    if not args.no_memory_worker:
+        # 启动时只做一次有界的追赶，不启动定时器。任何失败都会落回 durable job，
+        # 下次启动/退出或手动执行 `muse-memory-worker` 时继续。
+        def _catch_up_memory() -> None:
+            try:
+                from muse.memory.worker import MemoryWorker
+
+                MemoryWorker(store=recorder.store).drain(scope="default", max_jobs=1)
+            except Exception:
+                pass
+
+        threading.Thread(target=_catch_up_memory, name="muse-memory-catchup", daemon=True).start()
 
     inbox = SteeringInbox()
     _start_stdin_reader(inbox)
@@ -373,6 +391,14 @@ def main(argv: list[str] | None = None) -> None:
         if episode_id is not None:
             try:
                 recorder.seal_episode(episode_id)
+            except Exception:
+                pass
+        if episode_id is not None and not args.no_memory_worker:
+            # 会话结束是抽取触发器；只处理一项，积压留给下次启动或手动 worker。
+            try:
+                from muse.memory.worker import MemoryWorker
+
+                MemoryWorker(store=recorder.store).drain(scope="default", max_jobs=1)
             except Exception:
                 pass
 

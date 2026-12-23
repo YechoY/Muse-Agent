@@ -1,4 +1,4 @@
-"""Append-only episodic memory (v4): episodes, messages, evidence and links."""
+"""只追加的情节记忆：Episode、原始消息、证据与链接。"""
 
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ class EpisodeMessage:
 
     @property
     def effective_time(self) -> str:
-        """Sort/answer by when the event happened, not when we inserted it."""
+        """按事件实际发生的时间排序和作答，而不是按入库时间。"""
         return self.occurred_at or self.recorded_at
 
 
@@ -102,6 +102,15 @@ class MemoryLink:
     meta: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class EpisodeSearchHit:
+    """原始 Episode 的一条检索命中；返回的是待核对的原文，不是事实结论。"""
+
+    episode: Episode
+    message: EpisodeMessage
+    score: float = 0.0
+
+
 def _episode_from_row(row: Any) -> Episode:
     return Episode(
         id=row["id"],
@@ -133,7 +142,7 @@ def _message_from_row(row: Any) -> EpisodeMessage:
 
 
 def episode_content_hash(messages: Iterable[EpisodeMessage]) -> str:
-    """Stable digest of the *immutable payload* of an episode for offline reuse."""
+    """情节不可变载荷的稳定摘要，用于离线复用和完整性校验。"""
     payload = [
         {
             "seq": m.seq,
@@ -152,13 +161,13 @@ def episode_content_hash(messages: Iterable[EpisodeMessage]) -> str:
 
 
 class EpisodeRecorder:
-    """The only entry point for appending experience.
+    """追加原始经历的唯一入口。
 
-    Important invariants:
-    - raw messages are append-only while an episode is open; sealing freezes them;
-    - time-sensitive ordering uses occurred_at (falling back to recorded_at);
-    - sealing is idempotent and enqueues one durable ``extract_episode`` job;
-    - message_id is an idempotency key supplied by the caller or generated here.
+    关键不变量：
+    - Episode 打开期间原始消息只追加；封存后冻结；
+    - 对时间敏感的处理使用 occurred_at（缺失时回退到 recorded_at）；
+    - 封存是幂等的，只持久化入队一个 ``extract_episode`` 任务；
+    - message_id 是调用方提供或这里生成的幂等键。
     """
 
     def __init__(self, store: Any | None = None, *, scope: str = "default", now=now_iso) -> None:
@@ -359,7 +368,7 @@ class EpisodeRecorder:
         session_id: str | None = None,
         summary: str | None = None,
     ) -> Episode | None:
-        """Seal an episode, freeze its digest, and enqueue extraction idempotently."""
+        """封存情节、冻结内容摘要，并幂等入队抽取任务。"""
         with self.store.transaction() as conn:
             if episode_id is None:
                 if not session_id:
@@ -417,7 +426,7 @@ class EpisodeRecorder:
         *,
         sensitivity: str = "normal",
     ) -> list[EpisodeMessage]:
-        """Append a batch while skipping system/private-reasoning fields."""
+        """批量追加消息，跳过 system 和私有推理字段。"""
         batch = list(messages)
         tool_names: dict[str, str] = {}
         for raw in batch:
@@ -513,3 +522,97 @@ def list_links(store: Any, memory_id: str, *, scope: str) -> list[MemoryLink]:
             (scope, memory_id, memory_id),
         ).fetchall()
     return [_row_to_link(row) for row in rows]
+
+
+def _epoch(value: str | None) -> float | None:
+    """把 ISO 时间转成可排序的 epoch；坏时间只影响排序，不让检索崩掉。"""
+    if not value:
+        return None
+    from muse.memory.pipeline import _parse_iso
+
+    try:
+        return _parse_iso(value, field="time").timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def search_episodes(
+    store: Any,
+    query: str = "",
+    *,
+    scope: str = "default",
+    start: str | None = None,
+    end: str | None = None,
+    limit: int = 8,
+    allowed_sensitivities: Iterable[str] = ("normal",),
+) -> list[EpisodeSearchHit]:
+    """按原文检索 Episode，返回每个 Episode 最匹配的一条消息。
+
+    这是原文找回通道，不依赖抽取器、语义事实或向量索引。因此即使
+    ``extract_episode`` 尚未运行，也能找到「上次说过什么」。
+    默认只看 normal 敏感级；不返回 system/推理文本（它们从未入 Episode）。
+    """
+    from muse.memory.pipeline import _parse_iso
+    from muse.memory.tokenize import query_tokens
+
+    start_ts = _parse_iso(start, field="start").timestamp() if start else None
+    end_ts = _parse_iso(end, field="end").timestamp() if end else None
+    if start_ts is not None and end_ts is not None and start_ts > end_ts:
+        raise ValueError("检索时间范围起点晚于终点")
+    allowed = frozenset(allowed_sensitivities)
+    q = (query or "").strip()
+    q_norm = " ".join(q.lower().split())
+    # 单字（如“的”）会把几乎所有句子都变成命中，优先只比较有判别力的词。
+    q_tokens = query_tokens(q) if q else []
+    terms = {t for t in q_tokens if len(t) > 1} or set(q_tokens)
+
+    recorder = EpisodeRecorder(store, scope=scope)
+    hits: list[EpisodeSearchHit] = []
+    for episode in recorder.list_episodes(scope=scope, limit=100_000):
+        best: tuple[float, float, EpisodeMessage] | None = None
+        for message in recorder.messages(episode.id):
+            if message.sensitivity not in allowed:
+                continue
+            ts = _epoch(message.effective_time)
+            if start_ts is not None and (ts is None or ts < start_ts):
+                continue
+            if end_ts is not None and (ts is None or ts > end_ts):
+                continue
+            score = 0.0
+            if q:
+                content_norm = " ".join((message.content or "").lower().split())
+                exact = bool(q_norm and q_norm in content_norm)
+                matched = terms & set(query_tokens(message.content))
+                if not exact and not matched:
+                    continue
+                score = (2.0 if exact else 0.0) + sum(
+                    1.0 if len(token) > 1 else 0.25 for token in matched
+                )
+            key = (score, ts if ts is not None else float("-inf"))
+            if best is None or key > best[:2]:
+                best = (key[0], key[1], message)
+        if best is not None:
+            hits.append(EpisodeSearchHit(episode, best[2], best[0]))
+
+    hits.sort(
+        key=lambda hit: (
+            hit.score,
+            _epoch(hit.message.effective_time) or float("-inf"),
+        ),
+        reverse=True,
+    )
+    return hits[: max(0, int(limit))]
+
+
+__all__ = [
+    "Episode",
+    "EpisodeMessage",
+    "EpisodeSearchHit",
+    "EpisodeRecorder",
+    "MemoryEvidence",
+    "MemoryLink",
+    "episode_content_hash",
+    "list_evidence",
+    "list_links",
+    "search_episodes",
+]

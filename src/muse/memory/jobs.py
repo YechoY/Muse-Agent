@@ -1,8 +1,7 @@
-"""Durable, idempotent memory jobs (v4).
+"""持久化、幂等的记忆任务队列。
 
-The queue is intentionally tiny and storage-backed: it is enough for episode
-extraction/reflection to survive restarts, while a worker can be added without
-changing the service boundary.
+队列很小，且直接落在 SQLite 里：够让情节抽取、反思等任务跨重启存活，
+增减 worker 也不必改动写入服务的边界。
 """
 
 from __future__ import annotations
@@ -23,7 +22,7 @@ DEFAULT_LEASE_SECONDS = 300
 
 
 class JobLeaseLostError(RuntimeError):
-    """The caller no longer owns the current running lease for this job."""
+    """调用方已不再持有该任务当前的 running 租约。"""
 
 
 def new_job_id() -> str:
@@ -108,7 +107,7 @@ def enqueue_job(
     meta: dict[str, Any] | None = None,
     now: str | None = None,
 ) -> MemoryJob:
-    """Enqueue once per dedupe key; retries/replays return the existing job."""
+    """每个去重键只入队一次；重试或重放返回已有任务。"""
     if type not in JOB_TYPES:
         raise ValueError(f"不支持的任务类型：{type}，可选：{sorted(JOB_TYPES)}")
     if type == "" or scope == "":
@@ -209,12 +208,11 @@ def claim_due_job(
     now: str | None = None,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
 ) -> MemoryJob | None:
-    """Atomically claim one due job with a recoverable, fenced lease.
+    """原子地领取一个已到期任务，并拿到可回收、带栅栏的租约。
 
-    ``BEGIN IMMEDIATE`` serializes the read-modify-write across connections;
-    expired running leases are returned to pending (or failed after their last
-    attempt).  Only the holder of the returned ``claim_token`` may complete or
-    fail that lease.
+    ``BEGIN IMMEDIATE`` 让多个连接之间的读改写串行化；过期的 running
+    租约会回到 pending（最后一次尝试过期的则直接 failed）。只有持有返回的
+    ``claim_token`` 的 worker 才能完成或标记这次租约失败。
     """
     now = now or now_iso()
     if not worker_id:
@@ -223,7 +221,7 @@ def claim_due_job(
         raise ValueError("lease_seconds 必须 >= 1")
     lease_until = _plus_seconds(now, int(lease_seconds))
     with store.transaction(immediate=True) as conn:
-        # Recover jobs whose previous owner died or exceeded its lease.
+        # 回收之前的 worker 已退出、或已超过租约时间的任务。
         stale_sql = (
             "SELECT * FROM memory_jobs WHERE status = 'running' "
             "AND (lease_until IS NULL OR lease_until <= ?)"
@@ -321,8 +319,13 @@ def fail_job(
     retry_after_seconds: int = 60,
     now: str | None = None,
     claim_token: str | None = None,
+    permanent: bool = False,
 ) -> str:
-    """Record a failure; return the resulting status ('pending' or 'failed')."""
+    """记录失败并返回结果状态（'pending' 或 'failed'）。
+
+    ``permanent=True`` 用于确定性输入错误（Episode 缺失/无效、完整性
+    校验不通过等）——这种错误重试也不会恢复。
+    """
     now_s = now or now_iso()
     now_dt = _parse_time(now_s)
     with store.transaction() as conn:
@@ -331,7 +334,7 @@ def fail_job(
             raise KeyError(f"任务不存在：{job_id}")
         _assert_lease_owner(row, claim_token, now_s)
         attempts = int(row["attempts"])
-        status = "failed" if attempts >= int(row["max_attempts"]) else "pending"
+        status = "failed" if permanent or attempts >= int(row["max_attempts"]) else "pending"
         next_run = (
             now_dt + timedelta(seconds=max(0, retry_after_seconds) * max(1, attempts))
         ).replace(microsecond=0).isoformat()

@@ -1,23 +1,19 @@
-"""MemoryService (v4): one transactional boundary for all semantic writes.
+"""MemoryService：所有语义记忆写入共用的一个事务边界。
 
-The service is deliberately independent of the current CLI/LLM: extractors,
-tools and imports can call the same contract.  The first v4 slice supports
-evidence-backed facts/preferences, authoritative correction, disputed values,
-idempotent evidence, explicit forget and append-only history.
+它刻意不依赖当前 CLI 或 LLM 实现：抽取器、工具和导入器都能调用同一契约。
+当前支持带证据的事实/偏好、用户权威纠正、争议并存、幂等证据、显式遗忘
+与只追加的历史记录。
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 from muse.memory.episodes import (
     MemoryEvidence,
-    MemoryLink,
-    _row_to_evidence,
     list_evidence,
     list_links,
 )
@@ -54,6 +50,7 @@ from muse.memory.pipeline import (
     normalize_subject,
     normalize_text,
 )
+from muse.memory import repository
 from muse.memory.tokenize import build_match_query
 
 
@@ -68,7 +65,7 @@ def _stable_id(prefix: str, *parts: str) -> str:
 
 @dataclass(frozen=True)
 class EvidenceRef:
-    """A caller-supplied pointer to an original episode message quote."""
+    """调用方提供的原始情节消息引用，指向可核对的一段原文。"""
 
     message_id: str
     quote: str
@@ -121,17 +118,7 @@ class MemoryService:
         return build_keywords(item)
 
     def _legacy_evidence_text(self, conn: Any, memory_id: str) -> str:
-        rows = conn.execute(
-            """SELECT quote FROM memory_evidence
-               WHERE target_kind = 'memory' AND target_id = ? AND relation = 'supports'
-               ORDER BY created_at ASC, rowid ASC""",
-            (memory_id,),
-        ).fetchall()
-        quotes: list[str] = []
-        for row in rows:
-            q = row["quote"]
-            if q and q not in quotes:
-                quotes.append(q)
+        quotes = repository.supporting_quotes(conn, memory_id)
         if not quotes:
             return ""
         return normalize_evidence("；".join(quotes))
@@ -139,21 +126,13 @@ class MemoryService:
     def _cascade_links(
         self, conn: Any, scope: str, source_ids: Iterable[str], *, reason: str, now: str
     ) -> list[MemoryItem]:
-        """Invalidate memory items reachable via derived_from edges (recursively)."""
+        """沿 derived_from 边递归失效所有可达的派生记忆。"""
         frontier = set(source_ids)
         seen = set(frontier)
         invalidated: list[MemoryItem] = []
         while frontier:
-            marks = ",".join("?" for _ in frontier)
-            rows = conn.execute(
-                f"""SELECT from_id FROM memory_links
-                    WHERE scope = ? AND relation = 'derived_from'
-                      AND to_kind = 'memory' AND to_id IN ({marks})""",
-                [scope, *sorted(frontier)],
-            ).fetchall()
             next_frontier: set[str] = set()
-            for row in rows:
-                item_id = row["from_id"]
+            for item_id in repository.direct_derived_children(conn, scope, frontier):
                 if item_id in seen:
                     continue
                 seen.add(item_id)
@@ -241,13 +220,7 @@ class MemoryService:
         for ref in refs:
             if not ref.message_id:
                 raise ValueError("证据缺少 message_id")
-            row = conn.execute(
-                """SELECT m.*, e.scope AS episode_scope
-                   FROM episode_messages m
-                   JOIN episodes e ON e.id = m.episode_id
-                   WHERE m.message_id = ? AND e.scope = ?""",
-                (ref.message_id, scope),
-            ).fetchone()
+            row = repository.find_episode_message(conn, ref.message_id, scope)
             if row is None:
                 raise ValueError(f"证据消息不存在或不属于当前 scope：{ref.message_id}")
             if ref.episode_id is not None and ref.episode_id != row["episode_id"]:
@@ -268,9 +241,8 @@ class MemoryService:
                 or default_source_for_role(row["role"])
             )
             validate_source_kind(source_kind)
-            # Authority follows the immutable transcript role, not a caller's
-            # label.  An extractor (or injected tool text) must not be able to
-            # turn an assistant/tool message into a user-authoritative source.
+            # 权威性跟原文角色绑定，不信任调用方贴的标签。抽取器或被注入的
+            # 工具文本，都不能把 assistant/tool 消息冒充成用户权威来源。
             if source_kind in AUTHORITATIVE_SOURCE_KINDS and row["role"] != "user":
                 raise ValueError(
                     "只有 user 消息才能作为权威来源"
@@ -304,27 +276,20 @@ class MemoryService:
         eid = _stable_id(
             "ev", target_kind, target_id, ref.message_id, ref.quote, ref.relation
         )
-        conn.execute(
-            """INSERT OR IGNORE INTO memory_evidence
-               (id, target_kind, target_id, episode_id, message_id, quote,
-                source_kind, relation, observed_at, created_at, meta)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                eid,
-                target_kind,
-                target_id,
-                ref.episode_id,
-                ref.message_id,
-                ref.quote,
-                ref.source_kind,
-                ref.relation,
-                ref.observed_at,
-                now,
-                json.dumps(ref.meta, ensure_ascii=False),
-            ),
+        return repository.insert_evidence(
+            conn,
+            evidence_id=eid,
+            target_kind=target_kind,
+            target_id=target_id,
+            episode_id=ref.episode_id,
+            message_id=ref.message_id,
+            quote=ref.quote,
+            source_kind=ref.source_kind,
+            relation=ref.relation,
+            observed_at=ref.observed_at,
+            created_at=now,
+            meta=ref.meta,
         )
-        row = conn.execute("SELECT * FROM memory_evidence WHERE id = ?", (eid,)).fetchone()
-        return _row_to_evidence(row)
 
     def _add_link(
         self,
@@ -346,28 +311,72 @@ class MemoryService:
         lid = _stable_id(
             "lnk", scope, from_kind, from_id, to_kind, to_id, relation
         )
-        conn.execute(
-            """INSERT OR IGNORE INTO memory_links
-               (id, scope, from_kind, from_id, to_kind, to_id, relation,
-                relation_confidence, activation_weight, created_at, updated_at, meta)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                lid,
-                scope,
-                from_kind,
-                from_id,
-                to_kind,
-                to_id,
-                relation,
-                relation_confidence,
-                activation_weight,
-                now,
-                now,
-                json.dumps(meta or {}, ensure_ascii=False),
-            ),
+        repository.insert_link(
+            conn,
+            link_id=lid,
+            scope=scope,
+            from_kind=from_kind,
+            from_id=from_id,
+            to_kind=to_kind,
+            to_id=to_id,
+            relation=relation,
+            now=now,
+            relation_confidence=relation_confidence,
+            activation_weight=activation_weight,
+            meta=meta,
         )
 
     # ------------------------------------------------------------------ public writes
+
+    def _reject_stale_candidate(
+        self,
+        conn: Any,
+        current: list[MemoryItem],
+        *,
+        kind: str,
+        subject_key: str | None,
+        supports: list[_ResolvedEvidence],
+    ) -> None:
+        """别让晚到的抽取器把某个主题回退成旧值。
+
+        ``created_at``/``updated_at`` 只表示 Muse 何时写入该行，不代表用户
+        何时说过。抽取任务可能乱序完成，所以新旧判定必须看原始证据的
+        ``observed_at``。当候选比同一版本槽位中已有权威支持还旧时，整条
+        拒绝：既不能取代新值，也不能反过来把两边都变成争议。
+        """
+        if not subject_key or kind == "appraisal":
+            return
+        observed = [
+            _parse_iso(ref.observed_at, field="observed_at")
+            for ref in supports
+            if ref.observed_at
+        ]
+        if not observed:
+            return
+        candidate_observed = max(observed)
+        slot_ids = [
+            item.id
+            for item in current
+            if kind_of(item) == kind and item.subject_key == subject_key
+        ]
+        if not slot_ids:
+            return
+        latest_existing: tuple[str, Any] | None = None
+        for observed_at in repository.authoritative_observations(
+            conn, slot_ids, AUTHORITATIVE_SOURCE_KINDS
+        ):
+            try:
+                when = _parse_iso(observed_at, field="observed_at")
+            except ValueError:
+                continue
+            if latest_existing is None or when > latest_existing[1]:
+                latest_existing = (observed_at, when)
+        if latest_existing is not None and candidate_observed < latest_existing[1]:
+            raise ValueError(
+                "迟到的旧记忆候选：observed_at="
+                f"{candidate_observed.isoformat()} 早于同槽位最新权威证据 "
+                f"{latest_existing[0]}，不能覆盖或争议化现有值"
+            )
 
     def remember(
         self,
@@ -422,7 +431,7 @@ class MemoryService:
                 meta_dict["author"] = "agent"
             derived_from: list[str] = []
             if kind == "insight":
-                # insight must be derived from at least one original memory/episode
+                # insight 必须从至少一条原始记忆/经历派生
                 refs_meta = meta_dict.get("derived_from")
                 if not isinstance(refs_meta, list) or not refs_meta:
                     raise ValueError("insight 需要 meta.derived_from 指向原始证据/记忆")
@@ -439,9 +448,8 @@ class MemoryService:
                     if source_id not in derived_from:
                         derived_from.append(source_id)
 
-            # A disputed value is still a current candidate.  An authoritative
-            # confirmation must be able to resolve it rather than creating an
-            # unrelated third value on the same subject slot.
+            # 争议值仍是当前候选。新的权威确认应能解决它，而不是在同一
+            # 主题槽位上再制造一个无关的第三值。
             current = [
                 m
                 for m in self.store.list(include_inactive=True, scope=scope)
@@ -460,6 +468,13 @@ class MemoryService:
                 ),
                 None,
             )
+            self._reject_stale_candidate(
+                conn,
+                current,
+                kind=kind,
+                subject_key=subject_key or (duplicate.subject_key if duplicate else None),
+                supports=supports,
+            )
             if duplicate is not None:
                 added: list[MemoryEvidence] = []
                 for ref in resolved:
@@ -470,9 +485,8 @@ class MemoryService:
                 )
                 bound_subject = False
                 if subject_key is not None and duplicate.subject_key is None:
-                    # Re-writing previously unslotted content with an explicit
-                    # subject must enter that subject slot instead of silently
-                    # becoming a duplicate while another value stays active.
+                    # 再次写入原来没有槽位的内容，并显式给出主题时，必须
+                    # 进入该主题槽位，不能让它悄悄变成重复项而另一个值仍有效。
                     duplicate.subject_key = subject_key
                     if subject:
                         duplicate.subject = subject
@@ -563,8 +577,8 @@ class MemoryService:
                         if hasattr(self.store, "delete_embeddings"):
                             self.store.delete_embeddings(other.id)
                 elif duplicate.status == STATUS_ACTIVE and peers:
-                    # Existing unsubjected duplicate just revealed a conflicting
-                    # same-slot value, and this write is not authoritative.
+                    # 原有的无槽位重复项现在暴露出同一槽位冲突，而本次写入
+                    # 不是用户权威来源。
                     duplicate.status = STATUS_DISPUTED
                     duplicate.updated_at = now
                     self.store.replace(duplicate)

@@ -80,7 +80,7 @@ class MemoryItem:
     last_used_at: str | None = None
     keywords: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
-    # v4 fields (appended for positional compatibility with v3 callers)
+    # 后置字段，保持旧调用方按位置构造 MemoryItem 的兼容性
     kind: str = ""
     subject_key: str | None = None
     valid_from: str | None = None

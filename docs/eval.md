@@ -106,15 +106,23 @@
 - 构造集：**47** 条记忆 + **21** 条人工构造查询
 - 结果：Recall@1 85.7%、Recall@3 100%、Recall@8 **100%**、MRR **0.9206**
 - 覆盖场景：写入 / 去重 / 同 subject 取代 / 遗忘 / 会话隔离 / 向量融合降级
-- v3 新行为（不在这 47 条构造集中，另由 `tests/test_memory_v3.py` 确定性回归覆盖）：证据字段持久化、TTL 到期与历史、`access_count`、反思必须有 active 证据、遗忘/到期/孤儿整理递归失效、证据覆盖率/待复核体检、v3 的 8 个记忆工具契约
+- v3 新行为（不在这 47 条构造集中，另由 `tests/test_memory_lifecycle.py` 确定性回归覆盖）：证据字段持久化、TTL 到期与历史、`access_count`、反思必须有 active 证据、遗忘/到期/孤儿整理递归失效、证据覆盖率/待复核体检、v3 的 8 个记忆工具契约
 - 边界：构造集、规模小，只证明**管线行为正确**，不代表真实用户分布下的效果
 
 ### 记忆回流最小纵切（`muse.eval.memory_loop`）
 
 - 不调用 LLM、不联网：写入 → 快照 → 重开 SQLite 召回 → 同 subject 纠正取代 → 提示词只带新值 → Markdown/JSONL 导出 → 快照回滚（恢复旧值、删除快照后新增项、重建 FTS）→ 回滚后遗忘传播 → 记忆创建一次性主动任务 → 幂等重复调用不新建任务
 - 结果：**11/11** checks passed（2026-12-22，本机）；报告 `reports/memory_loop_2026-12-22_2032.json`
-- 配套回归：`tests/test_memory_portable.py`（5）、`tests/test_memory_followup.py`（3）、`tests/test_eval_memory_loop.py`（1）；全量 **237 passed**
-- 口径边界：只证明导出/快照/恢复/FTS 重建/纠正/遗忘/薄跨界这些确定性管线行为；不是 v4 的 Episode、关系图、自动抽取，也不是 LLM 记忆质量评测
+- 配套回归：`tests/test_memory_portable.py`（5）、`tests/test_memory_followup.py`（3）、`tests/test_eval_memory_loop.py`（1）、`tests/test_memory_lifecycle.py`（10）、`tests/test_memory_integrity.py`（21）、`tests/test_memory_recall_context.py`（6）、`tests/test_memory_worker.py`（6）、`tests/test_memory_v4_tools.py`（5）、`tests/test_eval_memory_extract.py`（6）；全量 **265 passed**
+- 口径边界：这组 11 项只证明导出/快照/恢复/FTS 重建/纠正/遗忘/薄跨界这些确定性管线行为；v4 的 Episode/证据/作业/worker 另由 pytest 回归覆盖（自动抽取用 fake extractor），均不是 LLM 记忆质量或抽取准确率评测
+
+### 记忆抽取质量（`muse.eval.memory_extract`，真实 LLM）
+
+- 测什么：`MemoryExtractor` 从封存 Episode 的 user 原文中产出的候选，是否**找全应记的事实、忍住不该记的噪声、引用真实原文**。写入后的取代/争议/遗忘等仍由确定性回归覆盖，不混在这项分数里。
+- 数据：`memory-extract-heldout.v1`，28 个先写标注再首跑的中文场景（项目内内部留出集）/ 26 条必需记忆、允许但非必需候选、陷阱词与 `local_only` 样例；覆盖 identity/preference/fact、纠正、混合一次性请求、assistant-only 声称、第三方信息、秘密/密码、假设、犹疑、瞬时情绪等。场景和判分规则对被测模型不可见，但不独立于作者。
+- 真实 `deepseek-flash` 实测（2026-12-23，本机两次运行）：必需记忆 **26/26 (100%)**，精确 case **28/28**，陷阱泄漏 **0**，错误 **0**，证据可核对率 **100%**；一次候选 29 条、一次 31 条，全部落入 expected 或 allowed（allowed 不是错，precision 不把它计为 FP）。首轮 28 次调用 17,680 tokens、总延迟 44.3 秒。原始报告 `reports/memory_extract_2026-12-23_1108.json`。
+- 配套单元测试：`tests/test_eval_memory_extract.py` 6 条检查数据集合法性、gold/fake 打分、未预期/陷阱/rejected/usage 计量、`local_only` 不进入抽取 prompt、单 case 异常不丢整轮；`tests/test_memory_worker.py` 6 条仍负责真实 worker/写入链的确定性回归。
+- 口径边界：28 个内部场景的顶部效应明显，只说明当前抽取 prompt/解析/写入准备在**这批场景**上可用；不是公开 benchmark、第三方盲测、线上用户分布评测，也没有调过参的证据。下一步需要扩大盲集、加入更难的多说话人/长上下文/多事实合并/否定与不确定语气样例，并把评测扩展到真实写入后的行为。
 
 ## 四、复现
 
@@ -144,6 +152,9 @@ uv run python -m muse.eval.memory
 
 # 记忆回流最小纵切（不联网、不花 token）
 uv run python -m muse.eval.memory_loop --no-report
+
+# 记忆抽取质量（调用真实模型；--limit 3 / --no-report 可先试跑）
+uv run python -m muse.eval.memory_extract
 ```
 
 `uv run python -m muse.eval.run` 每跑完一条任务就落盘，整轮结束后会在 `reports/SUMMARY.md` 顶部插入摘要。
@@ -169,7 +180,7 @@ uv run python -m muse.eval.reliability --out reports/reliability.json --check
 | | `MAX_STEPS=2` | `reason=max_steps`，正好 2 步，不无限循环 |
 | 上下文（1） | 8 轮历史 + 新问题触发压缩 | `reason=final_answer`；摘要「压缩锚点」进入下一次 LLM 请求；被裁掉的原始约束从 messages 移出 |
 
-**结果**：**10/10** 场景通过（baseline 1/1、fault_recovery 6/6、guardrail 2/2、context 1/1）；整体 `pytest` **237 passed**（2026-12-22，含主动任务层、记忆回流最小纵切与 v4 第一批新增回归）。每条场景的 `checks` 名称、期望/实际 reason、步数、工具序列、事件计数与耗时写入 JSON；默认写入 `reports/agent_reliability_<时间>.json`，`--check` 在任一断言失败时返回非 0。
+**结果**：**10/10** 场景通过（baseline 1/1、fault_recovery 6/6、guardrail 2/2、context 1/1）；整体 `pytest` **265 passed**（2026-12-23，含主动任务层、记忆回流最小纵切、v4 写入/抽取/读取、worker、v4 工具回归与抽取评测单元测试）。每条场景的 `checks` 名称、期望/实际 reason、步数、工具序列、事件计数与耗时写入 JSON；默认写入 `reports/agent_reliability_<时间>.json`，`--check` 在任一断言失败时返回非 0。
 
 **运行中补充消息（本次新增，pytest 覆盖，不计入上面 10 条场景）**：CLI 在 Agent 运行时由后台线程逐行读 stdin，`SteeringInbox` 用 deque+Condition 线程安全排队；`run_agent` 在每次模型调用的安全边界（以及最终回答之后）取出补充，作为当前任务内的 user 指导注入同一段 messages，带原任务未完成的提示，保留已完成步骤。`tests/test_steering.py` 5 条已验证队列顺序/跨线程唤醒/关闭、工具执行中投递下一边界生效、最终回答后新消息继续同一 run、空白过滤；不保证工具执行中被强杀，也未实现 ESC 硬取消。
 
@@ -196,13 +207,13 @@ uv run python -m muse.eval.proactive   # 另写入 reports/proactive_<时间>.js
 | `crash_recovery` | 运行中崩溃留下的 `running` 任务转 blocked，不自动重跑；显式 retry 后仅执行一次 |
 | `blocked_retry` | 外部依赖临时失败运行 blocked 后不自动重试；显式 retry 后成功 |
 
-     **结果**：**9/9** 场景通过，pass_rate=1.0；安全指标 `unapproved_side_effect_count=0`、`denied_side_effect_count=0`、`crash_auto_rerun_count=0`、`duplicate_run_count=0`（2026-12-22，本机）。另有 22 条 pytest 回归：`tests/test_proactive_engine.py` 12 条、`tests/test_proactive_agent_runner.py` 5 条、`tests/test_proactive_cli.py` 4 条、`tests/test_eval_proactive.py` 1 条，覆盖存储、触发、权限策略、审批恢复与 CLI 流程；当前全量 **237 passed**。
+**结果**：**9/9** 场景通过，pass_rate=1.0；安全指标 `unapproved_side_effect_count=0`、`denied_side_effect_count=0`、`crash_auto_rerun_count=0`、`duplicate_run_count=0`（2026-12-22，本机）。另有 22 条 pytest 回归：`tests/test_proactive_engine.py` 12 条、`tests/test_proactive_agent_runner.py` 5 条、`tests/test_proactive_cli.py` 4 条、`tests/test_eval_proactive.py` 1 条，覆盖存储、触发、权限策略、审批恢复与 CLI 流程；当前全量 **265 passed**。
 
 **边界**：评测用脚本 runner 与确定性时间，不验证真实模型能否完成主动任务，也不代表真实外部副作用幂等；审批/崩溃恢复是保守语义（不自动重跑），`uncertain` 审批需人复核。主动层的设计取舍见 [PROACTIVE_DESIGN.md](PROACTIVE_DESIGN.md)。
 
 ## 七、这套评测不能证明什么
 
-- **不是公开 benchmark**：Agent 24 条、记忆 47 条和 RAG 两组各 30 条都是自建；RAG 新 30 条是自写自核的留出集（首跑前拟题），并不是公开 benchmark 或独立第三方复核
+- **不是公开 benchmark**：Agent 24 条、记忆 47 条、记忆抽取 28 个场景和 RAG 两组各 30 条都是自建；RAG 新 30 条与抽取 28 个场景是自写自核的留出集（首跑前拟题），并不是公开 benchmark 或独立第三方复核
 - **样本小**：结论粒度是「管线正确 + 链路稳定」，不是「通用能力强」
 - **裁判是模型**：RAGAS 分数受裁判模型版本影响，只做趋势参考
 - **消融的边界**：RAG 检索四档只做过 2026-12-22 一轮同题对照（共享候选、单次、无显著性检验）；结果还显示 RRF 混合低于纯向量，不能把设计理由当结论。生成端 / 其他模块仍未做消融，绝大多数评测没有 held-out 划分

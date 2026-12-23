@@ -242,30 +242,39 @@ def test_consolidate_invalidates_reflection_when_any_evidence_is_unusable(store)
     ]
 
 
-def test_v3_tool_contract_roundtrip(store, monkeypatch):
-    from muse.memory import pipeline as pipeline_mod
-    from muse.memory import recall as recall_mod
-    from muse.memory import reflection as reflection_mod
+def test_v4_tool_contract_roundtrip(store, monkeypatch):
+    import json
 
-    monkeypatch.setattr(pipeline_mod, "get_store", lambda: store)
-    monkeypatch.setattr(recall_mod, "get_store", lambda: store)
-    monkeypatch.setattr(reflection_mod, "get_store", lambda: store)
-
+    from muse.memory.episodes import EpisodeRecorder
+    from muse.memory.service import MemoryService
     from muse.tools import memory as tools_mem
 
     monkeypatch.setattr(tools_mem, "get_store", lambda: store)
-    msg = tools_mem.remember(
-        "用户喜欢喝美式咖啡", category="preference", subject="咖啡偏好", importance=4,
-        confidence=0.9, evidence="用户原话：早上必须先来一杯美式", ttl_days=30,
+    recorder = EpisodeRecorder(store)
+    episode = recorder.ensure_open_episode(
+        "s1", started_at="2026-12-22T20:00:00+00:00"
+    )
+    recorder.append_message(
+        episode.id,
+        "user",
+        "早上必须先来一杯美式咖啡。",
+        occurred_at="2026-12-22T20:01:00+00:00",
+    )
+    msg = tools_mem.memory_remember(
+        "用户喜欢喝美式咖啡", kind="preference", subject_key="coffee", importance=4,
+        confidence=0.9,
     )
     assert "已记住" in msg
-    mid = msg.split("id=")[1].split("）")[0].split("，")[0].strip()
-    detail = tools_mem.memory_get(mid)
-    assert "用户原话：早上必须先来一杯美式" in detail
-    assert '"access_count": 0' in detail
-    assert "用户喜欢喝美式咖啡" in tools_mem.memory_recall("美式咖啡")
+    item = next(m for m in MemoryService(store).list() if m.kind == "preference")
+    detail = json.loads(tools_mem.memory_get(item.id))
+    assert detail["evidence"][0]["quote"] == "早上必须先来一杯美式咖啡。"
+    assert detail["memory"]["access_count"] == 0
+    assert item.id in tools_mem.memory_search("美式咖啡")
 
-    refl = tools_mem.memory_reflect("用户偏好有明确来源的咖啡相关记忆", evidence_ids=mid)
+    refl = tools_mem.memory_reflect(
+        "用户偏好有明确来源的咖啡相关记忆", evidence_ids=item.id
+    )
     assert "已记住" in refl
-    assert "当前生效 2 条" in tools_mem.memory_consolidate()
-    assert "证据覆盖 2/2" in tools_mem.memory_consolidate()
+    summary = tools_mem.memory_consolidate()
+    assert "当前生效 2 条" in summary
+    assert "未完成抽取任务" in summary

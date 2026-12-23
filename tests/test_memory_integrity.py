@@ -772,3 +772,106 @@ def test_job_dedupe_is_scoped_and_concurrent_claim_has_one_winner(tmp_path):
         for memory_store in stores:
             memory_store.close()
     assert sorted(value or "" for value in results) == sorted(["", alice.id])
+
+
+def test_stale_authoritative_candidate_cannot_supersede_newer_slot(store):
+    rec, ep, clock = _episode(store)
+    m_new = rec.append_message(
+        ep.id,
+        "user",
+        "更正一下，我现在住在北京。",
+        occurred_at="2026-12-22T19:59:00+00:00",
+    )
+    svc = MemoryService(store, scope="alice", now=clock)
+    current = svc.remember(
+        "用户住在北京",
+        kind="fact",
+        subject_key="user.city",
+        evidence=EvidenceRef(m_new.message_id, "现在住在北京"),
+    )
+    assert current.action == "added"
+
+    m_old = rec.append_message(
+        ep.id,
+        "user",
+        "其实我之前住在成都。",
+        occurred_at="2026-12-20T10:00:00+00:00",
+    )
+    with pytest.raises(ValueError, match="迟到"):
+        svc.remember(
+            "用户住在成都",
+            kind="fact",
+            subject_key="user.city",
+            evidence=EvidenceRef(m_old.message_id, "之前住在成都"),
+        )
+    assert store.get(current.item.id).status == STATUS_ACTIVE
+    assert [
+        m.id for m in svc.list(kind="fact") if m.subject_key == "user.city"
+    ] == [current.item.id]
+
+    clock.advance(1)
+    m_later = rec.append_message(
+        ep.id,
+        "user",
+        "后来又搬到上海了。",
+        occurred_at=clock.value,
+    )
+    later = svc.remember(
+        "用户住在上海",
+        kind="fact",
+        subject_key="user.city",
+        evidence=EvidenceRef(m_later.message_id, "又搬到上海了"),
+    )
+    assert later.action == "superseded"
+    assert store.get(current.item.id).status == STATUS_SUPERSEDED
+    assert store.get(later.item.id).status == STATUS_ACTIVE
+
+
+def test_legacy_memory_db_migrates_without_losing_rows(tmp_path):
+    """旧库没有 expires_at/evidence 等列时，打开不能崩溃，也不能丢旧记忆。"""
+    import sqlite3
+
+    from muse.memory.kinds import kind_of
+
+    path = tmp_path / "memory.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE memory_items (
+            id TEXT PRIMARY KEY, scope TEXT NOT NULL, category TEXT NOT NULL,
+            content TEXT NOT NULL, subject TEXT, importance INTEGER NOT NULL,
+            confidence REAL NOT NULL, status TEXT NOT NULL, superseded_by TEXT,
+            source TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+            last_used_at TEXT, keywords TEXT NOT NULL DEFAULT '',
+            meta TEXT NOT NULL DEFAULT '{}'
+        );
+        INSERT INTO memory_items
+            (id, scope, category, content, importance, confidence, status, source,
+             created_at, updated_at, keywords)
+        VALUES ('mem_legacy', 'default', 'preference', '用户喜欢喝美式咖啡', 4, 0.9,
+                'active', 'legacy', '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00', '美式 咖啡');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    migrated = SqliteMemoryStore(path)
+    try:
+        items = migrated.list(include_inactive=True, scope="default")
+        assert [m.id for m in items] == ["mem_legacy"]
+        item = items[0]
+        assert item.content == "用户喜欢喝美式咖啡"
+        assert item.evidence == ""
+        assert item.expires_at is None
+        assert item.access_count == 0
+        assert item.sensitivity == "normal"
+        assert kind_of(item) == "preference"
+    finally:
+        migrated.close()
+
+    reopened = SqliteMemoryStore(path)
+    try:
+        assert [m.id for m in reopened.list(scope="default")] == ["mem_legacy"]
+    finally:
+        reopened.close()

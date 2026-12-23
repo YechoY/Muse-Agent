@@ -318,46 +318,71 @@ def test_transaction_rolls_back_all(store):
 
 # ---------------- 工具 ----------------
 
-def test_tool_remember_recall_update_forget(store, monkeypatch):
-    from muse.memory import pipeline as pipeline_mod
+def test_tool_remember_search_correct_forget(store, monkeypatch):
+    """工具只通过 v4 证据链操作：记住、检索、纠正、忘记。"""
+    import json
+
+    from muse.memory.episodes import EpisodeRecorder
+    from muse.memory.service import MemoryService
     from muse.tools import memory as tools_mem
 
-    monkeypatch.setattr(pipeline_mod, "get_store", lambda: store)
-    from muse.memory.store import get_store as _real_get_store
+    monkeypatch.setattr(tools_mem, "get_store", lambda: store)
+    recorder = EpisodeRecorder(store)
+    episode = recorder.ensure_open_episode(
+        "s1", started_at="2026-12-22T20:00:00+00:00"
+    )
+    recorder.append_message(
+        episode.id,
+        "user",
+        "我住在上海，所在城市是上海。",
+        occurred_at="2026-12-22T20:01:00+00:00",
+    )
 
-    monkeypatch.setattr("muse.memory.recall.get_store", lambda: store)
-
-    msg = tools_mem.remember("用户住在上海", category="profile", subject="所在城市", importance=5)
+    msg = tools_mem.memory_remember(
+        "用户住在上海", kind="identity", subject_key="city", importance=5
+    )
     assert "已记住" in msg and "mem_" in msg
-    mid = msg.split("id=")[1].split("）")[0].split("，")[0].strip()
+    item = next(m for m in MemoryService(store).list() if m.kind == "identity")
+    detail = json.loads(tools_mem.memory_get(item.id))
+    assert detail["memory"]["access_count"] == 0
+    assert detail["evidence"][0]["quote"] == "我住在上海，所在城市是上海。"
+    assert item.id in tools_mem.memory_search("上海")
 
-    listed = tools_mem.memory_list(category="profile")
-    assert "用户住在上海" in listed and mid in listed
-
-    assert "住在上海" in tools_mem.memory_update(id=mid, importance=2)
-    assert tools_mem.memory_recall("我住在哪个城市") and "用户住在上海" in tools_mem.memory_recall("我住在哪个城市")
-    assert "已忘记" in tools_mem.memory_forget(id=mid)
-    assert "当前没有记忆" in tools_mem.memory_list()
-    assert "没有找到" in tools_mem.memory_recall("我住在哪个城市") or "当前" in tools_mem.memory_recall("我住在哪个城市")
-    assert _real_get_store  # 仅用于说明真实存储类存在
+    recorder.append_message(
+        episode.id,
+        "user",
+        "更正一下，我搬去杭州了。",
+        occurred_at="2026-12-22T20:02:00+00:00",
+    )
+    corrected = tools_mem.memory_correct(
+        item.id, content="用户住在杭州", evidence_quote="我搬去杭州了"
+    )
+    assert "杭州" in corrected
+    new = next(
+        m for m in MemoryService(store).list() if m.content == "用户住在杭州"
+    )
+    assert new.id in tools_mem.memory_search("杭州")
+    assert "已忘记" in tools_mem.memory_forget(new.id)
+    assert "杭州" not in tools_mem.memory_search("杭州").split("原始对话", 1)[0]
 
 
 def test_tool_schema_generation_has_new_fields():
     from muse.tools import memory as tools_mem
 
     for name in [
-        "remember", "memory_recall", "memory_list", "memory_update", "memory_forget",
-        "memory_get", "memory_reflect", "memory_consolidate",
+        "memory_search", "memory_get", "memory_remember", "memory_correct",
+        "memory_forget", "memory_reflect", "memory_consolidate", "memory_followup",
     ]:
         assert callable(getattr(tools_mem, name))
     from muse.core.tool import get_specs
 
     specs = {s["function"]["name"]: s["function"] for s in get_specs()}
-    assert set(specs["remember"]["parameters"]["properties"]) == {
-        "content", "category", "subject", "importance", "confidence", "evidence", "ttl_days",
+    assert set(specs["memory_remember"]["parameters"]["properties"]) == {
+        "content", "kind", "subject_key", "importance", "confidence",
+        "evidence_quote", "ttl_days", "expires_at", "sensitivity",
     }
-    assert specs["remember"]["parameters"]["required"] == ["content"]
-    assert "id" in specs["memory_update"]["parameters"]["required"]
+    assert specs["memory_remember"]["parameters"]["required"] == ["content"]
+    assert specs["memory_correct"]["parameters"]["required"] == ["id"]
 
 
 def test_core_legacy_facade_save_and_load(store, monkeypatch):

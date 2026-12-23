@@ -1,8 +1,7 @@
-"""v4 memory taxonomy and source policy.
+"""记忆种类与来源策略。
 
-This module is the single place for adding a new semantic memory kind.  Storage
-and retrieval only depend on the descriptor, so new kinds do not need schema
-changes (they share memory_items) and existing v3 categories remain readable.
+新增语义记忆种类只改这里。存储和召回只依赖种类描述，因此新增种类不需要
+改表结构（它们仍共用 memory_items），旧的 category 也仍可读取。
 """
 
 from __future__ import annotations
@@ -82,7 +81,7 @@ def validate_source_kind(source_kind: str) -> str:
 
 
 def kind_of(item: MemoryItem) -> str:
-    """Return the v4 kind, falling back to the v3 category for old rows."""
+    """返回新 kind；旧数据没有 kind 时按 category 回退映射。"""
     if item.kind:
         return item.kind
     if item.category == "profile":

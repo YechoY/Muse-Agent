@@ -37,9 +37,11 @@ muse-eval-memory = "muse.eval.memory:main"
 muse-eval-reliability = "muse.eval.reliability:main"
 muse-eval-proactive = "muse.eval.proactive:main"
 muse-eval-memory-loop = "muse.eval.memory_loop:main"
+muse-eval-memory-extract = "muse.eval.memory_extract:main"
 muse-proactive = "muse.app.proactive_cli:main"
 muse-memory-index = "muse.memory.vectors:main"
 muse-memory = "muse.memory.portable:main"
+muse-memory-worker = "muse.memory.worker:main"
 
 [dependency-groups]
 dev = [
