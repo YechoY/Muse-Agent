@@ -512,14 +512,21 @@ def _row_to_link(row: Any) -> MemoryLink:
     )
 
 
-def list_links(store: Any, memory_id: str, *, scope: str) -> list[MemoryLink]:
+def list_links(
+    store: Any,
+    memory_id: str,
+    *,
+    scope: str,
+    target_kind: str = "memory",
+) -> list[MemoryLink]:
+    """列出以 target 为任一端点的链接；默认 memory，procedure 用 target_kind。"""
     with store.transaction() as conn:
         rows = conn.execute(
             """SELECT * FROM memory_links
                WHERE scope = ? AND
-                     ((from_kind = 'memory' AND from_id = ?) OR (to_kind = 'memory' AND to_id = ?))
+                     ((from_kind = ? AND from_id = ?) OR (to_kind = ? AND to_id = ?))
                ORDER BY created_at ASC, rowid ASC""",
-            (scope, memory_id, memory_id),
+            (scope, target_kind, memory_id, target_kind, memory_id),
         ).fetchall()
     return [_row_to_link(row) for row in rows]
 

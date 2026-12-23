@@ -14,13 +14,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from muse import config as muse_config
+from muse.memory.entities import normalize_entity_key
 from muse.memory.episodes import Episode, EpisodeMessage
 from muse.memory.kinds import MEMORY_KINDS
 
 EXTRACTABLE_KINDS = ("identity", "preference", "fact")
-PROMPT_VERSION = "memory-extract-prompt.v1"
+PROMPT_VERSION = "memory-extract-prompt.v2"
 SCHEMA_VERSION = "memory-candidate.v1"
-EXTRACTOR_VERSION = "muse.memory.extractor.llm.v1"
+EXTRACTOR_VERSION = "muse.memory.extractor.llm.v2"
 
 
 class ExtractionError(RuntimeError):
@@ -41,6 +42,7 @@ class ExtractionCandidate:
     subject_key: str | None = None
     importance: int = 3
     confidence: float = 0.8
+    entity_key: str | None = None
 
 
 @dataclass
@@ -74,7 +76,11 @@ EXTRACTION_SYSTEM_PROMPT = """\
 5. subject_key 只给同一 kind 下天然单值的槽位，用稳定小写英文，例如
    location.city、occupation.role、identity.preferred_name；
    多值偏好不要设 subject_key。
-6. importance 为 1..5 的整数，confidence 为 0..1 的数。只输出候选，
+6. 可选 entity_key：只在内容明确关于原文中命名的某个人物、宠物、项目或
+   组织时填写，用稳定小写键表示，如 person:小王、pet:团子、project:muse；
+   不要猜昵称、不要推断未明说的关系、不要记录第三方隐私。关于用户本人
+   或没有明确对象的记忆留空。只有明确陈述 Muse/助手自身时才用 self:muse。
+7. importance 为 1..5 的整数，confidence 为 0..1 的数。只输出候选，
    不返回解释、Markdown 或思考过程。
 
 输出格式：
@@ -161,6 +167,13 @@ def _validate_candidate(item: Any, messages_by_id: Mapping[str, EpisodeMessage])
     if len(content) > max_content_chars:
         raise ValueError(f"content 超过 {max_content_chars} 字符")
     subject_key = _normalize_subject_key(item.get("subject_key"))
+    raw_entity_key = item.get("entity_key")
+    entity_key = None
+    if raw_entity_key not in (None, ""):
+        try:
+            entity_key = normalize_entity_key(raw_entity_key)
+        except ValueError as exc:
+            raise ValueError(f"entity_key 不合法：{exc}") from exc
 
     raw_importance = _number_in(
         item.get("importance"), default=3, name="importance", lo=1, hi=5
@@ -204,6 +217,7 @@ def _validate_candidate(item: Any, messages_by_id: Mapping[str, EpisodeMessage])
         kind=kind,
         content=content,
         subject_key=subject_key,
+        entity_key=entity_key,
         importance=importance,
         confidence=confidence,
         evidence=tuple(evidence),
@@ -228,14 +242,19 @@ def parse_extraction_response(
         raise ExtractionError("抽取结果的 candidates 必须是数组")
 
     batch = ExtractionBatch(model=model)
-    seen: set[tuple[str, str, str | None]] = set()
+    seen: set[tuple[str, str, str | None, str | None]] = set()
     for index, item in enumerate(raw_candidates):
         try:
             candidate = _validate_candidate(item, messages_by_id)
         except ValueError as exc:
             batch.rejected.append({"index": index, "reason": str(exc)})
             continue
-        key = (candidate.kind, candidate.content, candidate.subject_key)
+        key = (
+            candidate.kind,
+            candidate.content,
+            candidate.subject_key,
+            candidate.entity_key,
+        )
         if key in seen:
             batch.rejected.append({"index": index, "reason": "同一次抽取中的重复候选"})
             continue

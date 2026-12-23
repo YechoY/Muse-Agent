@@ -99,6 +99,41 @@ CREATE INDEX IF NOT EXISTS idx_links_from
 CREATE INDEX IF NOT EXISTS idx_links_to
     ON memory_links(scope, to_kind, to_id, relation);
 
+-- 程序记忆：版本化的“怎么做”知识。草稿与已退役项不注入上下文，也不能被
+-- 当作可执行权限；活跃性由流程所有者（技能/审批入口）显式确认。
+CREATE TABLE IF NOT EXISTS procedures (
+    id             TEXT PRIMARY KEY,
+    scope          TEXT NOT NULL,
+    name           TEXT NOT NULL,
+    when_to_use    TEXT NOT NULL,
+    body_md        TEXT NOT NULL,
+    version        INTEGER NOT NULL DEFAULT 1,
+    status         TEXT NOT NULL DEFAULT 'draft',
+    supersedes_id  TEXT,
+    success_count  INTEGER NOT NULL DEFAULT 0,
+    failure_count  INTEGER NOT NULL DEFAULT 0,
+    last_used_at   TEXT,
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL,
+    keywords       TEXT NOT NULL DEFAULT '',
+    sensitivity    TEXT NOT NULL DEFAULT 'normal',
+    meta           TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_procedures_scope_status
+    ON procedures(scope, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS procedure_history (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    procedure_id TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    before       TEXT,
+    after        TEXT,
+    reason       TEXT,
+    changed_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_procedure_history
+    ON procedure_history(procedure_id, id);
+
 CREATE TABLE IF NOT EXISTS memory_jobs (
     id           TEXT PRIMARY KEY,
     type         TEXT NOT NULL,

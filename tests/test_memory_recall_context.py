@@ -52,6 +52,8 @@ def _add(
     content: str,
     *,
     kind: str = "fact",
+    subject: str = "",
+    subject_key: str = "",
     importance: int = 3,
     status: str = STATUS_ACTIVE,
     sensitivity: str = "normal",
@@ -63,6 +65,8 @@ def _add(
         content=content,
         category=MEMORY_KINDS[kind].category,
         kind=kind,
+        subject=subject,
+        subject_key=subject_key,
         importance=importance,
         confidence=0.9,
         status=status,
@@ -211,3 +215,89 @@ def test_expired_items_disappear_with_ttl(store):
     )
     assert item.content not in after.text
     assert store.get(item.id).status == STATUS_EXPIRED
+
+
+def test_kind_quotas_keep_minority_types_in_recall(store):
+    facts = [
+        _add(store, f"用户喝咖啡时偏好无糖方案，事实 {i}", importance=5)
+        for i in range(6)
+    ]
+    insights = [
+        _add(store, f"咖啡记录反映用户偏好稳定的晨间节奏，洞见 {i}", kind="insight")
+        for i in range(2)
+    ]
+
+    ctx = assemble_memory_context(
+        "咖啡", top_k=6, pinned_limit=0, store=store, allowed_sensitivities=("normal",)
+    )
+    kinds = [c.kind for c in ctx.relevant]
+    assert len(ctx.relevant) == 6
+    assert kinds.count("fact") == 4
+    assert kinds.count("insight") == 2
+    assert {c.id for c in ctx.relevant} & {i.id for i in insights}
+    assert ctx.quota_dropped == 2
+    assert set(ctx.quota_dropped_ids) <= {f.id for f in facts}
+    assert ctx.quota_dropped == len(ctx.quota_dropped_ids)
+
+    unrestricted = assemble_memory_context(
+        "咖啡",
+        top_k=6,
+        pinned_limit=0,
+        store=store,
+        use_quotas=False,
+        allowed_sensitivities=("normal",),
+    )
+    assert [c.kind for c in unrestricted.relevant] == ["fact"] * 6
+    assert unrestricted.quota_dropped == 0
+
+
+def test_subject_quota_leaves_room_for_other_topic(store, monkeypatch):
+    import muse.config as muse_config
+
+    monkeypatch.setattr(muse_config.CONFIG.memory.recall.quota, "per_subject_cap", 1)
+    coffee = [
+        _add(store, f"用户常点咖啡饮品 {i}", subject_key="coffee", importance=5)
+        for i in range(3)
+    ]
+    tea = _add(store, "用户常点茶饮品", subject_key="tea", importance=4)
+    ctx = assemble_memory_context("饮品", top_k=2, pinned_limit=0, store=store)
+    ids = [c.id for c in ctx.relevant]
+    assert len(ids) == 2
+    assert tea.id in ids
+    assert len(set(ids) & {c.id for c in coffee}) == 1
+    assert len({c.id for c in coffee} - set(ids)) == 2
+
+
+def test_quota_can_be_disabled_by_configuration(store, monkeypatch):
+    import muse.config as muse_config
+
+    monkeypatch.setattr(muse_config.CONFIG.memory.recall.quota, "enabled", False)
+    for i in range(5):
+        _add(store, f"用户咖啡偏好 记录{i}", importance=5)
+    ctx = assemble_memory_context("咖啡", top_k=5, pinned_limit=0, store=store)
+    assert len(ctx.relevant) == 5
+    assert ctx.quota_dropped == 0
+
+
+def test_compact_card_truncates_only_the_prompt_view(store, monkeypatch):
+    import muse.config as muse_config
+
+    tail = "只说在全文结尾可见的标记"
+    item = _add(store, "用户喜欢手冲咖啡，" + ("很详细的记录" * 20) + tail, importance=4)
+    monkeypatch.setattr(muse_config.CONFIG.memory.recall.disclosure, "enabled", True)
+    ctx = assemble_memory_context("手冲咖啡", top_k=3, pinned_limit=0, store=store)
+    assert item.id in ctx.text
+    assert "手冲咖啡" in ctx.text
+    assert tail not in ctx.text
+    assert "memory_get" in ctx.text
+    assert store.get(item.id).content.endswith(tail)
+
+
+def test_compact_card_disabled_keeps_full_content_in_context(store, monkeypatch):
+    import muse.config as muse_config
+
+    tail = "完整结尾"
+    item = _add(store, "用户喜欢手冲咖啡，" + ("很详细的记录" * 20) + tail, importance=4)
+    monkeypatch.setattr(muse_config.CONFIG.memory.recall.disclosure, "enabled", False)
+    ctx = assemble_memory_context("手冲咖啡", top_k=3, pinned_limit=0, store=store)
+    assert item.content in ctx.text

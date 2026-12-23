@@ -379,7 +379,7 @@ def test_tool_schema_generation_has_new_fields():
     specs = {s["function"]["name"]: s["function"] for s in get_specs()}
     assert set(specs["memory_remember"]["parameters"]["properties"]) == {
         "content", "kind", "subject_key", "importance", "confidence",
-        "evidence_quote", "ttl_days", "expires_at", "sensitivity",
+        "evidence_quote", "ttl_days", "expires_at", "sensitivity", "entity_key",
     }
     assert specs["memory_remember"]["parameters"]["required"] == ["content"]
     assert specs["memory_correct"]["parameters"]["required"] == ["id"]

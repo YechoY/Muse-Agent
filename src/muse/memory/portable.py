@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 from collections import defaultdict
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -385,6 +386,46 @@ def _build_parser() -> argparse.ArgumentParser:
     restore.add_argument("path")
     restore.add_argument("--scope", help="把整库快照恢复到某个 scope；不传则整库恢复")
     restore.add_argument("--yes", action="store_true", help="确认执行破坏性恢复")
+
+    procedure = subs.add_parser(
+        "procedure", help="程序记忆（SOP）：查看草稿 / 显式批准生效 / 退役"
+    )
+    proc_sub = procedure.add_subparsers(dest="procedure_command", required=True)
+    plist = proc_sub.add_parser("list", help="列出当前 scope 中允许进入上下文的程序记忆")
+    plist.add_argument("--scope", default="default")
+    plist.add_argument(
+        "--status", choices=["all", "draft", "active", "retired"], default="all"
+    )
+    plist.add_argument("--limit", type=int, default=50)
+
+    pshow = proc_sub.add_parser("show", help="查看步骤、证据、链接与版本历史")
+    pshow.add_argument("id")
+    pshow.add_argument("--scope", default="default")
+
+    ppropose = proc_sub.add_parser(
+        "propose", help="用原文证据创建 draft（不会自动传给模型）"
+    )
+    ppropose.add_argument("name")
+    ppropose.add_argument("when_to_use")
+    ppropose.add_argument("body_md")
+    ppropose.add_argument("--message-id", required=True)
+    ppropose.add_argument("--quote", required=True)
+    ppropose.add_argument("--sensitivity", default="normal")
+    ppropose.add_argument("--scope", default="default")
+
+    papprove = proc_sub.add_parser("approve", help="用户显式批准 draft → active")
+    papprove.add_argument("id")
+    papprove.add_argument("--scope", default="default")
+
+    pretire = proc_sub.add_parser("retire", help="退役一条程序记忆（保留历史）")
+    pretire.add_argument("id")
+    pretire.add_argument("--reason", default="manual_retire")
+    pretire.add_argument("--scope", default="default")
+
+    precord = proc_sub.add_parser("record", help="记录一条 active 程序记忆的实际使用结果")
+    precord.add_argument("id")
+    precord.add_argument("--outcome", choices=["success", "failure"], required=True)
+    precord.add_argument("--scope", default="default")
     return parser
 
 
@@ -411,6 +452,67 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(text, end="")
             return 0
+
+        if args.command == "procedure":
+            from muse.memory.procedures import ProcedureService
+            from muse.memory.service import EvidenceRef
+
+            service = ProcedureService(store, scope=args.scope)
+            command = args.procedure_command
+            if command == "list":
+                status = None if args.status == "all" else args.status
+                for procedure in service.list_procedures(
+                    status=status, limit=args.limit
+                ):
+                    print(
+                        f"{procedure.id}\t{procedure.status}\tv{procedure.version}\t"
+                        f"{procedure.name}"
+                    )
+                return 0
+            if command == "show":
+                detail = service.get_procedure(args.id)
+                if detail is None:
+                    print(f"未找到程序记忆：{args.id}")
+                    return 1
+                payload = {
+                    "procedure": asdict(detail["procedure"]),
+                    "evidence": [asdict(ev) for ev in detail["evidence"]],
+                    "links": [asdict(link) for link in detail["links"]],
+                    "history": detail["history"],
+                }
+                print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+                return 0
+            if command == "propose":
+                procedure = service.propose_procedure(
+                    args.name,
+                    args.when_to_use,
+                    args.body_md,
+                    evidence=EvidenceRef(
+                        message_id=args.message_id, quote=args.quote
+                    ),
+                    sensitivity=args.sensitivity,
+                    source="cli:procedure_propose",
+                )
+                print(f"已创建草稿：{procedure.id}（v{procedure.version}）")
+                return 0
+            if command == "approve":
+                procedure = service.approve_procedure(args.id)
+                print(f"已生效：{procedure.id}（v{procedure.version}，{procedure.status}）")
+                return 0
+            if command == "retire":
+                procedure = service.retire_procedure(args.id, reason=args.reason)
+                print(f"已退役：{procedure.id}（{procedure.status}）")
+                return 0
+            if command == "record":
+                procedure = service.record_outcome(
+                    args.id, success=args.outcome == "success"
+                )
+                print(
+                    f"已记录：{procedure.id} 成功 {procedure.success_count} / "
+                    f"失败 {procedure.failure_count}"
+                )
+                return 0
+            return 2
 
         if args.snapshot_command == "create":
             path = create_snapshot(

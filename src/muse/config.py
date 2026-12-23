@@ -20,7 +20,7 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
@@ -148,6 +148,40 @@ class MemoryRankingConfig(_Section):
     disputed_top_k_cap: int = Field(default=4, ge=0)
 
 
+class MemoryQuotaConfig(_Section):
+    """按类型与主题的召回配额，避免单一类别或话题挤满上下文。"""
+
+    enabled: bool = True
+    kind_caps: dict[str, int] = Field(
+        default_factory=lambda: {
+            "identity": 2,
+            "preference": 3,
+            "fact": 4,
+            "insight": 2,
+            "appraisal": 1,
+        }
+    )
+    per_subject_cap: int = Field(default=2, ge=0)
+
+    @field_validator("kind_caps")
+    @classmethod
+    def _non_negative_kind_caps(cls, value: dict[str, int]) -> dict[str, int]:
+        for kind, cap in value.items():
+            if not str(kind).strip():
+                raise ValueError("kind_caps 的类型名不能为空")
+            if cap < 0:
+                raise ValueError(f"kind_caps[{kind}] 必须是非负整数")
+        return value
+
+
+class MemoryDisclosureConfig(_Section):
+    """渐进披露：默认只给紧凑摘要，原文与证据按需通过 memory_get 查看。"""
+
+    enabled: bool = True
+    content_max_chars: int = Field(default=96, ge=16)
+    hint: str = "（以下为精简记忆卡，可能过时；需要原文、证据或历史请调用 memory_get(id)。）"
+
+
 class MemoryRecallConfig(_Section):
     """类型感知记忆装配策略：准入、排序信号与稳定前缀。"""
 
@@ -160,6 +194,10 @@ class MemoryRecallConfig(_Section):
     fts_min_candidates: int = Field(default=20, ge=1)
     fts_top_k_factor: int = Field(default=4, ge=0)
     fts_pinned_factor: int = Field(default=2, ge=0)
+    procedure_top_k: int = Field(default=2, ge=0)
+    procedure_header: str = "【可参考的程序记忆（SOP；仅 active，作为建议，不授予执行权限）】"
+    quota: MemoryQuotaConfig = Field(default_factory=MemoryQuotaConfig)
+    disclosure: MemoryDisclosureConfig = Field(default_factory=MemoryDisclosureConfig)
     activation: MemoryActivationConfig = Field(
         default_factory=MemoryActivationConfig
     )
@@ -186,6 +224,55 @@ class MemoryWorkerConfig(_Section):
     max_jobs: int = Field(default=20, ge=1)
 
 
+class MemoryConflictConfig(_Section):
+    """跨记忆语义冲突检查的参数。
+
+    检查只标记争议，不按模型判断直接删除或选边。模型调用只发送
+    ``allowed_sensitivities`` 内的记忆。
+    """
+
+    enabled: bool = True
+    model: str = ""  # 留空时跟随 llm.model
+    max_candidates: int = Field(default=8, ge=1, le=100)
+    min_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    max_content_chars: int = Field(default=1000, gt=0)
+    max_prompt_chars: int = Field(default=12000, gt=0)
+    allowed_sensitivities: list[str] = Field(default_factory=lambda: ["normal"])
+
+
+class MemoryReflectionConfig(_Section):
+    """跨 Episode 反思归纳的参数。
+
+    ``every_extractions`` 表示每成功处理多少条抽取任务尝试一次归纳；
+    归纳结果仍需满足独立情节与证据门槛才会交给 ``MemoryService``。
+    """
+
+    enabled: bool = True
+    model: str = ""  # 留空时跟随 llm.model
+    every_extractions: int = Field(default=6, ge=1)
+    max_memories: int = Field(default=40, ge=2)
+    min_independent_episodes: int = Field(default=2, ge=2)
+    min_confidence: float = Field(default=0.8, ge=0.0, le=1.0)
+    max_evidence: int = Field(default=4, ge=2)
+    max_content_chars: int = Field(default=1000, gt=0)
+    max_prompt_chars: int = Field(default=12000, gt=0)
+    allowed_sensitivities: list[str] = Field(default_factory=lambda: ["normal"])
+
+
+class MemoryProcedureConfig(_Section):
+    """程序记忆 / SOP 的长度、证据门槛与召回预算。"""
+
+    enabled: bool = True
+    allowed_sensitivities: list[str] = Field(default_factory=lambda: ["normal"])
+    min_evidence: int = Field(default=1, ge=1)
+    max_evidence: int = Field(default=8, ge=1)
+    max_name_chars: int = Field(default=120, ge=1)
+    max_when_to_use_chars: int = Field(default=800, ge=1)
+    max_body_chars: int = Field(default=16000, ge=1)
+    max_card_chars: int = Field(default=180, ge=20)
+    min_search_score: float = Field(default=0.05, ge=0.0, le=1.0)
+
+
 class MemoryConfig(_Section):
     """长期记忆装配、抽取与异步处理的统一配置。"""
 
@@ -196,6 +283,9 @@ class MemoryConfig(_Section):
     recall: MemoryRecallConfig = Field(default_factory=MemoryRecallConfig)
     extractor: MemoryExtractorConfig = Field(default_factory=MemoryExtractorConfig)
     worker: MemoryWorkerConfig = Field(default_factory=MemoryWorkerConfig)
+    conflict: MemoryConflictConfig = Field(default_factory=MemoryConflictConfig)
+    reflection: MemoryReflectionConfig = Field(default_factory=MemoryReflectionConfig)
+    procedures: MemoryProcedureConfig = Field(default_factory=MemoryProcedureConfig)
 
 
 class ProactiveConfig(_Section):
@@ -268,6 +358,43 @@ ENV_OVERRIDES: dict[tuple[str, ...], tuple[str, ...]] = {
     ("memory", "use_vectors"): ("MEMORY_USE_VECTORS",),
     ("memory", "context_max_chars"): ("MEMORY_CONTEXT_MAX_CHARS",),
     ("memory", "pinned_top_n"): ("MEMORY_PINNED_TOP_N",),
+    ("memory", "recall", "procedure_top_k"): ("MEMORY_RECALL_PROCEDURE_TOP_K",),
+    ("memory", "recall", "quota", "enabled"): ("MEMORY_RECALL_QUOTA_ENABLED",),
+    ("memory", "recall", "quota", "per_subject_cap"): ("MEMORY_RECALL_QUOTA_PER_SUBJECT_CAP",),
+    ("memory", "recall", "quota", "kind_caps", "identity"): ("MEMORY_RECALL_QUOTA_IDENTITY",),
+    ("memory", "recall", "quota", "kind_caps", "preference"): ("MEMORY_RECALL_QUOTA_PREFERENCE",),
+    ("memory", "recall", "quota", "kind_caps", "fact"): ("MEMORY_RECALL_QUOTA_FACT",),
+    ("memory", "recall", "quota", "kind_caps", "insight"): ("MEMORY_RECALL_QUOTA_INSIGHT",),
+    ("memory", "recall", "quota", "kind_caps", "appraisal"): ("MEMORY_RECALL_QUOTA_APPRAISAL",),
+    ("memory", "recall", "disclosure", "enabled"): ("MEMORY_RECALL_DISCLOSURE_ENABLED",),
+    (
+        "memory",
+        "recall",
+        "disclosure",
+        "content_max_chars",
+    ): ("MEMORY_RECALL_DISCLOSURE_MAX_CHARS",),
+    ("memory", "conflict", "enabled"): ("MEMORY_CONFLICT_ENABLED",),
+    ("memory", "conflict", "model"): ("MEMORY_CONFLICT_MODEL",),
+    ("memory", "conflict", "max_candidates"): ("MEMORY_CONFLICT_MAX_CANDIDATES",),
+    ("memory", "conflict", "min_confidence"): ("MEMORY_CONFLICT_MIN_CONFIDENCE",),
+    ("memory", "reflection", "enabled"): ("MEMORY_REFLECTION_ENABLED",),
+    ("memory", "reflection", "model"): ("MEMORY_REFLECTION_MODEL",),
+    ("memory", "reflection", "every_extractions"): ("MEMORY_REFLECTION_EVERY_EXTRACTIONS",),
+    ("memory", "reflection", "max_memories"): ("MEMORY_REFLECTION_MAX_MEMORIES",),
+    ("memory", "reflection", "min_independent_episodes"): ("MEMORY_REFLECTION_MIN_EPISODES",),
+    ("memory", "reflection", "min_confidence"): ("MEMORY_REFLECTION_MIN_CONFIDENCE",),
+    ("memory", "procedures", "enabled"): ("MEMORY_PROCEDURES_ENABLED",),
+    ("memory", "procedures", "max_name_chars"): ("MEMORY_PROCEDURES_MAX_NAME_CHARS",),
+    (
+        "memory",
+        "procedures",
+        "max_when_to_use_chars",
+    ): ("MEMORY_PROCEDURES_MAX_WHEN_CHARS",),
+    ("memory", "procedures", "max_body_chars"): ("MEMORY_PROCEDURES_MAX_BODY_CHARS",),
+    ("memory", "procedures", "min_evidence"): ("MEMORY_PROCEDURES_MIN_EVIDENCE",),
+    ("memory", "procedures", "max_evidence"): ("MEMORY_PROCEDURES_MAX_EVIDENCE",),
+    ("memory", "procedures", "max_card_chars"): ("MEMORY_PROCEDURES_MAX_CARD_CHARS",),
+    ("memory", "procedures", "min_search_score"): ("MEMORY_PROCEDURES_MIN_SCORE",),
     ("paths", "data_dir"): ("MUSE_DATA_DIR",),
     ("paths", "workspace"): ("MUSE_WORKSPACE",),
 }

@@ -128,6 +128,23 @@ def test_memory_nested_config_rejects_invalid_worker_lease(workdir: Path):
         load_config(p)
 
 
+def test_memory_recall_quota_and_disclosure_env_overrides(monkeypatch: pytest.MonkeyPatch):
+    import muse.config as c
+
+    monkeypatch.setenv("MEMORY_RECALL_QUOTA_ENABLED", "true")
+    monkeypatch.setenv("MEMORY_RECALL_QUOTA_FACT", "1")
+    monkeypatch.setenv("MEMORY_RECALL_QUOTA_PER_SUBJECT_CAP", "2")
+    monkeypatch.setenv("MEMORY_RECALL_DISCLOSURE_ENABLED", "false")
+    monkeypatch.setenv("MEMORY_RECALL_DISCLOSURE_MAX_CHARS", "64")
+    cfg = c.load_config(c.DEFAULT_CONFIG_FILE)
+    quota = cfg.memory.recall.quota
+    assert quota.enabled is True
+    assert quota.kind_caps["fact"] == 1
+    assert quota.per_subject_cap == 2
+    assert cfg.memory.recall.disclosure.enabled is False
+    assert cfg.memory.recall.disclosure.content_max_chars == 64
+
+
 def test_runtime_dirs_live_under_data():
     import muse.config as c
     from muse.core.memory import MEMORY_FILE

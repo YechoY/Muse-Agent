@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -28,6 +29,7 @@ from muse.memory.models import (
     STATUS_DISPUTED,
     MemoryItem,
     MemoryStore,
+    Procedure,
     now_iso,
 )
 from muse.memory.pipeline import DEFAULT_SCOPE, _parse_iso, expire_due
@@ -76,6 +78,13 @@ class MemoryContext:
     dropped: int
     text: str
     dropped_ids: tuple[str, ...] = ()
+    procedures: tuple[Procedure, ...] = ()
+    quota_dropped: int = 0
+    quota_dropped_ids: tuple[str, ...] = ()
+
+    @property
+    def procedure_ids(self) -> tuple[str, ...]:
+        return tuple(procedure.id for procedure in self.procedures)
 
     @property
     def items(self) -> tuple[MemoryItem, ...]:
@@ -217,8 +226,16 @@ def _pinned_sort_key(candidate: RecallCandidate) -> tuple[int, int, str]:
     )
 
 
-def _render(candidate: RecallCandidate) -> str:
+def _render(
+    candidate: RecallCandidate,
+    *,
+    compact: bool | None = None,
+) -> str:
+    """渲染记忆卡；默认只给摘要，完整正文/证据由 ``memory_get`` 提供。"""
     item = candidate.item
+    disclosure = muse_config.CONFIG.memory.recall.disclosure
+    if compact is None:
+        compact = bool(disclosure.enabled)
     parts = [
         f"[{item.id}]",
         _KIND_LABEL.get(candidate.kind, candidate.kind),
@@ -235,7 +252,56 @@ def _render(candidate: RecallCandidate) -> str:
     if item.expires_at:
         parts.append(f"到期={item.expires_at[:10]}")
     content = " ".join((item.content or "").split())
+    if compact and len(content) > disclosure.content_max_chars:
+        limit = max(1, int(disclosure.content_max_chars))
+        content = content[: max(1, limit - 1)].rstrip() + "…"
     return "- " + "｜".join(parts) + "：" + content
+
+
+def _subject_quota_key(item: MemoryItem) -> str | None:
+    """同主题限流的归一键；没有主题的普通条目不受主题配额约束。"""
+    raw = item.subject_key or item.subject or ""
+    key = " ".join(raw.strip().lower().split())
+    return key or None
+
+
+def _select_with_quotas(
+    candidates: list[RecallCandidate],
+    top_k: int,
+    *,
+    quota_cfg: Any,
+) -> tuple[list[RecallCandidate], tuple[str, ...]]:
+    """按全局分数选，但限制每个类型与每个主题的席位数。
+
+    未配置的类型不设上限；空出的席位不强行回填，避免单类/单话题再次
+    挤满上下文。被配额挡下的 id 单列，便于观测，不改变任何记忆状态。
+    """
+    if top_k <= 0:
+        return [], ()
+    by_kind: Counter[str] = Counter()
+    by_subject: Counter[str] = Counter()
+    selected: list[RecallCandidate] = []
+    blocked: list[str] = []
+    for candidate in candidates:
+        cap = int(quota_cfg.kind_caps.get(candidate.kind, top_k))
+        if by_kind[candidate.kind] >= cap:
+            blocked.append(candidate.id)
+            continue
+        subject = _subject_quota_key(candidate.item)
+        if (
+            subject
+            and quota_cfg.per_subject_cap > 0
+            and by_subject[subject] >= quota_cfg.per_subject_cap
+        ):
+            blocked.append(candidate.id)
+            continue
+        selected.append(candidate)
+        by_kind[candidate.kind] += 1
+        if subject:
+            by_subject[subject] += 1
+        if len(selected) >= top_k:
+            break
+    return selected, tuple(blocked)
 
 
 def _budgeted_text(
@@ -297,6 +363,7 @@ def assemble_memory_context(
     max_chars: int | None = None,
     pinned_limit: int | None = None,
     allowed_sensitivities: Iterable[str] | None = None,
+    use_quotas: bool | None = None,
 ) -> MemoryContext:
     """读取当前 scope 的记忆并组装成可直接注入 system prompt 的文本。
 
@@ -322,6 +389,8 @@ def assemble_memory_context(
     top_k = max(0, int(top_k))
     pinned_limit = max(0, int(pinned_limit))
     max_chars = max(0, int(max_chars))
+    if use_quotas is None:
+        use_quotas = bool(recall_cfg.quota.enabled)
 
     if allowed_sensitivities is None:
         allowed = frozenset(recall_cfg.allowed_sensitivities)
@@ -486,7 +555,13 @@ def assemble_memory_context(
         )
 
     candidates.sort(key=lambda c: (_rank_key(c), c.id), reverse=True)
-    selected = candidates[:top_k]
+    if use_quotas:
+        selected, quota_dropped_ids = _select_with_quotas(
+            candidates, top_k, quota_cfg=recall_cfg.quota
+        )
+    else:
+        selected = candidates[:top_k]
+        quota_dropped_ids = ()
 
     # 冲突项即使没命中 FTS 也不能被藏起来：按主题/词重叠挑出相关冲突，
     # 与 active 冲突分别展示，最多也占 top_k 的一部分。
@@ -556,16 +631,65 @@ def assemble_memory_context(
         )
     pinned_candidates.sort(key=_pinned_sort_key, reverse=True)
 
+    header = recall_cfg.header
+    disclosure = recall_cfg.disclosure
+    if disclosure.enabled and disclosure.hint.strip():
+        header = header.rstrip() + "\n" + disclosure.hint.strip()
     text, kept_pinned, kept_relevant, kept_disputed = _budgeted_text(
         pinned_candidates,
         selected,
         disputed_selected,
         max_chars=max_chars,
-        header=recall_cfg.header,
+        header=header,
     )
     kept_ids = {c.id for c in (*kept_pinned, *kept_relevant, *kept_disputed)}
     all_selected = [*pinned_candidates, *selected, *disputed_selected]
     dropped_ids = tuple(c.id for c in all_selected if c.id not in kept_ids)
+
+    # 程序记忆仅作为当前任务的建议候选，不参与“事实真值”的判断，也不
+    # 与语义记忆争抢 pinned 前缀。无查询时不主动注入；只展示已获批的
+    # active 版本，且仍受剩余字符预算和敏感级约束。
+    recalled_procedures: tuple[Procedure, ...] = ()
+    if q and top_k > 0 and recall_cfg.procedure_top_k > 0:
+        try:
+            from muse.memory.procedures import ProcedureService, procedure_card
+
+            candidates_for_procedures = ProcedureService(
+                store=store, scope=scope
+            ).search_procedures(
+                q,
+                limit=int(recall_cfg.procedure_top_k),
+                allowed_sensitivities=allowed,
+            )
+            if candidates_for_procedures:
+                prefix = str(recall_cfg.procedure_header or "").strip()
+                separator = "\n" if text and prefix else ""
+                available = max_chars - len(text) - len(separator)
+                if prefix and available > len(prefix) + 1:
+                    lines: list[str] = []
+                    kept_procedures: list[Procedure] = []
+                    for procedure in candidates_for_procedures:
+                        evidence = list_evidence(
+                            store, procedure.id, target_kind="procedure"
+                        )
+                        line = procedure_card(
+                            procedure,
+                            evidence_count=len(evidence),
+                            max_chars=int(memory_cfg.procedures.max_card_chars),
+                        )
+                        candidate_text = "\n".join([*lines, line])
+                        if len(prefix) + 1 + len(candidate_text) > available:
+                            break
+                        lines.append(line)
+                        kept_procedures.append(procedure)
+                    if lines:
+                        block = prefix + "\n" + "\n".join(lines)
+                        text = text + separator + block
+                        recalled_procedures = tuple(kept_procedures)
+        except Exception:
+            # 程序记忆是增强项，失败不能阻塞语义记忆召回。
+            logger.warning("程序记忆召回失败，已跳过", exc_info=True)
+
     context = MemoryContext(
         query=q,
         pinned=tuple(kept_pinned),
@@ -574,6 +698,9 @@ def assemble_memory_context(
         dropped=len(dropped_ids),
         text=text,
         dropped_ids=dropped_ids,
+        procedures=recalled_procedures,
+        quota_dropped=len(quota_dropped_ids),
+        quota_dropped_ids=quota_dropped_ids,
     )
     if touch and context.relevant:
         try:

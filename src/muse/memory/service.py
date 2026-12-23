@@ -12,13 +12,16 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from muse import config as muse_config
 from muse.memory.episodes import (
     MemoryEvidence,
     list_evidence,
     list_links,
 )
+from muse.memory.entities import normalize_entity_key
 from muse.memory.kinds import (
     AUTHORITATIVE_SOURCE_KINDS,
+    CONFLICTABLE_KINDS,
     EVIDENCE_RELATIONS,
     LINK_RELATIONS,
     MEMORY_KINDS,
@@ -113,6 +116,36 @@ class MemoryService:
 
     def _scope(self, scope: str | None) -> str:
         return scope or self.scope
+
+    def _schedule_semantic_review(
+        self,
+        item: MemoryItem,
+        *,
+        scope: str,
+        now: str,
+        trigger: str,
+    ) -> None:
+        """给可冲突的事实/偏好排一次后台语义复查；模型不阻塞当前写入。"""
+        cfg = muse_config.CONFIG.memory.conflict
+        if not cfg.enabled:
+            return
+        if kind_of(item) not in CONFLICTABLE_KINDS:
+            return
+        if (item.sensitivity or "normal") not in set(cfg.allowed_sensitivities):
+            return
+        if item.status != STATUS_ACTIVE:
+            return
+        from muse.memory.jobs import enqueue_job
+
+        enqueue_job(
+            self.store,
+            "resolve_scope",
+            scope,
+            target_id=item.id,
+            dedupe_key=f"resolve_scope:{item.id}",
+            meta={"memory_id": item.id, "trigger": trigger},
+            now=now,
+        )
 
     def _build_keywords(self, item: MemoryItem) -> str:
         return build_keywords(item)
@@ -326,6 +359,30 @@ class MemoryService:
             meta=meta,
         )
 
+    def _link_entities(
+        self,
+        conn: Any,
+        scope: str,
+        memory_id: str,
+        entity_keys: Iterable[str],
+        *,
+        now: str,
+        confidence: float = 1.0,
+    ) -> None:
+        """把记忆接到实体键；重述同一事实时天然幂等，不生成新的记忆。"""
+        for entity_key in sorted(set(entity_keys)):
+            self._add_link(
+                conn,
+                scope,
+                from_kind="memory",
+                from_id=memory_id,
+                to_kind="entity",
+                to_id=entity_key,
+                relation="about",
+                now=now,
+                relation_confidence=max(0.0, min(1.0, float(confidence))),
+            )
+
     # ------------------------------------------------------------------ public writes
 
     def _reject_stale_candidate(
@@ -386,6 +443,7 @@ class MemoryService:
         scope: str | None = None,
         subject_key: str | None = None,
         subject: str | None = None,
+        entity_key: str | None = None,
         importance: int = 3,
         confidence: float = 0.8,
         evidence: EvidenceRef | Mapping[str, Any] | Iterable[Any] | str | None = None,
@@ -411,6 +469,9 @@ class MemoryService:
         sensitivity = validate_sensitivity(sensitivity)
         subject_key = normalize_subject(subject_key)
         subject = normalize_subject(subject) or subject_key
+        normalized_entity = (
+            normalize_entity_key(entity_key) if entity_key is not None else None
+        )
         if source_kind is not None:
             validate_source_kind(source_kind)
         if meta is not None and not isinstance(meta, dict):
@@ -455,6 +516,16 @@ class MemoryService:
                 for m in self.store.list(include_inactive=True, scope=scope)
                 if m.status in {STATUS_ACTIVE, STATUS_DISPUTED}
             ]
+            entity_keys: set[str] = set()
+            if normalized_entity is not None:
+                entity_keys.add(normalized_entity)
+            if subject_key is not None:
+                # 新值要继承旧值关于“谁/什么”的归属，避免只换了内容就丢掉关系史。
+                for prior in current:
+                    if kind_of(prior) == kind and prior.subject_key == subject_key:
+                        entity_keys.update(
+                            repository.entity_keys_for_memory(conn, scope, prior.id)
+                        )
             duplicate = next(
                 (
                     m
@@ -476,6 +547,9 @@ class MemoryService:
                 supports=supports,
             )
             if duplicate is not None:
+                entity_keys.update(
+                    repository.entity_keys_for_memory(conn, scope, duplicate.id)
+                )
                 added: list[MemoryEvidence] = []
                 for ref in resolved:
                     added.append(self._insert_evidence(conn, "memory", duplicate.id, ref, now=now))
@@ -629,6 +703,17 @@ class MemoryService:
                     if duplicate.status != STATUS_DISPUTED
                     else "与同槽位现有记录冲突，双方标记为 disputed，等待澄清"
                 )
+                self._link_entities(
+                    conn,
+                    scope,
+                    duplicate.id,
+                    entity_keys,
+                    now=now,
+                    confidence=float(confidence),
+                )
+                self._schedule_semantic_review(
+                    duplicate, scope=scope, now=now, trigger="remember"
+                )
                 return MemoryWriteResult(
                     "deduplicated", duplicate, message, added
                 )
@@ -767,6 +852,9 @@ class MemoryService:
             item.evidence = self._legacy_evidence_text(conn, item.id)
             item.keywords = self._build_keywords(item)
             self.store.replace(item)
+            self._link_entities(
+                conn, scope, item.id, entity_keys, now=now, confidence=float(confidence)
+            )
 
         messages = {
             "added": "已记住（带可核对证据）",
@@ -774,6 +862,7 @@ class MemoryService:
             "superseded": "已按用户新值更新；旧值保留为 superseded，可追溯",
             "disputed": "与已有记录冲突，保留双方证据并标记为 disputed，等待澄清",
         }
+        self._schedule_semantic_review(item, scope=scope, now=now, trigger="remember")
         return MemoryWriteResult(
             action,
             item,
@@ -795,10 +884,14 @@ class MemoryService:
         confidence: float | None = None,
         importance: int | None = None,
         scope: str | None = None,
+        entity_key: str | None = None,
     ) -> MemoryWriteResult:
         scope = self._scope(scope)
         now = self._clock()
         self.expire_due(scope=scope, now=now)
+        normalized_entity = (
+            normalize_entity_key(entity_key) if entity_key is not None else None
+        )
         cleaned_new = normalize_text(new_content, limit=1000) if new_content is not None else None
         if new_content is not None and not cleaned_new:
             raise ValueError("纠正后的内容不能为空")
@@ -898,6 +991,22 @@ class MemoryService:
                         after=STATUS_ACTIVE,
                         reason=f"{reason}: same content; authoritative correction",
                     )
+                entity_keys = set(
+                    repository.entity_keys_for_memory(conn, scope, old.id)
+                )
+                if normalized_entity is not None:
+                    entity_keys.add(normalized_entity)
+                self._link_entities(
+                    conn,
+                    scope,
+                    old.id,
+                    entity_keys,
+                    now=now,
+                    confidence=float(old.confidence),
+                )
+                self._schedule_semantic_review(
+                    old, scope=scope, now=now, trigger="correct"
+                )
                 return MemoryWriteResult(
                     "deduplicated",
                     old,
@@ -964,6 +1073,17 @@ class MemoryService:
                 relation="supersedes",
                 now=now,
             )
+            entity_keys = set(repository.entity_keys_for_memory(conn, scope, old.id))
+            if normalized_entity is not None:
+                entity_keys.add(normalized_entity)
+            self._link_entities(
+                conn,
+                scope,
+                item.id,
+                entity_keys,
+                now=now,
+                confidence=float(item.confidence),
+            )
             inserted = [
                 self._insert_evidence(conn, "memory", item.id, ref, now=now)
                 for ref in resolved
@@ -971,6 +1091,7 @@ class MemoryService:
             item.evidence = self._legacy_evidence_text(conn, item.id)
             item.keywords = self._build_keywords(item)
             self.store.replace(item)
+        self._schedule_semantic_review(item, scope=scope, now=now, trigger="correct")
         return MemoryWriteResult(
             "corrected",
             item,
@@ -978,6 +1099,81 @@ class MemoryService:
             inserted,
             old,
         )
+
+    def mark_semantic_conflict(
+        self,
+        anchor_id: str,
+        peer_id: str,
+        *,
+        reason: str,
+        confidence: float,
+        job_id: str | None = None,
+        scope: str | None = None,
+    ) -> bool:
+        """把仍有依据的冲突双方标为 disputed；不选边、不删证据。
+
+        返回 False 表示有一方已不再 active（或不是可冲突的事实/偏好），
+        此时不改动任何记录。调用是幂等的：已 disputed 的记录不会被重复
+        写 history 或 link。
+        """
+        if not anchor_id or not peer_id or anchor_id == peer_id:
+            raise ValueError("语义冲突必须指向两条不同的记忆")
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise ValueError("confidence 必须是 0~1 的数字")
+        if not 0 <= float(confidence) <= 1:
+            raise ValueError("confidence 必须在 0~1 之间")
+        cleaned_reason = _ws(reason)
+        if not cleaned_reason:
+            raise ValueError("语义冲突必须给简短原因")
+        cleaned_reason = cleaned_reason[:500]
+        scope = self._scope(scope)
+        now = self._clock()
+        self.expire_due(scope=scope, now=now)
+        with self.store.transaction() as conn:
+            anchor = self.store.get_scoped(anchor_id, scope)
+            peer = self.store.get_scoped(peer_id, scope)
+            if anchor is None:
+                raise KeyError(f"记忆不存在或不在当前 scope：{anchor_id}")
+            if peer is None:
+                raise KeyError(f"记忆不存在或不在当前 scope：{peer_id}")
+            for item in (anchor, peer):
+                if item.status != STATUS_ACTIVE or kind_of(item) not in CONFLICTABLE_KINDS:
+                    return False
+            meta = {
+                "reason": cleaned_reason,
+                "confidence": float(confidence),
+                "job_id": job_id or "",
+                "detected_by": "semantic_conflict_detector",
+            }
+            for item in (anchor, peer):
+                item.status = STATUS_DISPUTED
+                item.updated_at = now
+                self.store.replace(item)
+                self.store.add_history(
+                    item.id,
+                    "semantic_conflict_disputed",
+                    field="status",
+                    before=STATUS_ACTIVE,
+                    after=STATUS_DISPUTED,
+                    reason=cleaned_reason,
+                )
+            for source, target in ((anchor, peer), (peer, anchor)):
+                self._add_link(
+                    conn,
+                    scope,
+                    from_kind="memory",
+                    from_id=source.id,
+                    to_kind="memory",
+                    to_id=target.id,
+                    relation="contradicts",
+                    now=now,
+                    relation_confidence=float(confidence),
+                    meta=meta,
+                )
+            if hasattr(self.store, "delete_embeddings"):
+                for item in (anchor, peer):
+                    self.store.delete_embeddings(item.id)
+        return True
 
     def forget(self, memory_id: str, *, reason: str = "user_requested", scope: str | None = None) -> str:
         scope = self._scope(scope)

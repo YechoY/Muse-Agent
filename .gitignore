@@ -26,6 +26,8 @@ docs/review/
 
 # 设计草稿、调研与第三方参考（不作为已实现功能的文档入库）
 docs/MEMORY_V4_PROPOSAL.md
+docs/MEMORY_ARCHITECTURE_PROPOSAL.md
+docs/PROACTIVE_DESIGN.md
 docs/TREND_RESEARCH_2026-12.md
 docs/references/
 docs/data/

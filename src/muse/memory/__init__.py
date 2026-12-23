@@ -19,8 +19,12 @@ from muse.memory.models import (
     STATUS_EXPIRED,
     STATUS_INVALIDATED,
     STATUS_SUPERSEDED,
+    PROCEDURE_ACTIVE,
+    PROCEDURE_DRAFT,
+    PROCEDURE_RETIRED,
     MemoryItem,
     MemoryStore,
+    Procedure,
     new_id,
     now_iso,
 )
@@ -86,6 +90,9 @@ from muse.memory.jobs import (
     list_jobs,
 )
 from muse.memory.service import EvidenceRef, MemoryService, MemoryWriteResult
+from muse.memory.procedures import ProcedureService, procedure_card
+from muse.memory.entities import SELF_ENTITY_KEY, normalize_entity_key
+from muse.memory.projection import MemoryProjectionService
 from muse.memory.recall_assembly import (
     MemoryContext,
     RecallCandidate,
@@ -113,6 +120,9 @@ __all__ = [
     "finish_job", "fail_job",
     "DEFAULT_LEASE_SECONDS", "JobLeaseLostError",
     "EvidenceRef", "MemoryService", "MemoryWriteResult",
+    "Procedure", "ProcedureService", "procedure_card",
+    "PROCEDURE_ACTIVE", "PROCEDURE_DRAFT", "PROCEDURE_RETIRED",
+    "SELF_ENTITY_KEY", "normalize_entity_key", "MemoryProjectionService",
     "MemoryContext", "RecallCandidate", "assemble_memory_context",
     "recall_context",
 ]

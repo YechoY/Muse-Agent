@@ -134,6 +134,26 @@ def test_remember_correct_reflect_and_forget_with_real_evidence(wired):
     assert any(m.kind == "appraisal" and m.meta.get("author") == "agent" for m in service.list())
 
 
+def test_memory_search_returns_compact_card_and_get_returns_full_record(wired):
+    store, _recorder, _episode = wired
+    tail = "全文结尾才出现的核对标记"
+    full = "用户喜欢手冲咖啡，" + ("每次都会记录水温和研磨度。" * 12) + tail
+    assert "已记住" in memory_tools.memory_remember(
+        full, kind="preference", importance=4
+    )
+    item = next(m for m in MemoryService(store).list() if m.content == full)
+
+    search = memory_tools.memory_search("手冲咖啡")
+    assert item.id in search
+    assert "手冲咖啡" in search
+    assert "memory_get" in search
+    assert tail not in search
+
+    detail = json.loads(memory_tools.memory_get(item.id))
+    assert detail["memory"]["content"] == full
+    assert detail["evidence"][0]["quote"] == "我叫杨金，住在成都，平时喝美式咖啡，不加糖。"
+
+
 def test_search_and_get_do_not_leak_private_material(wired):
     store, recorder, episode = wired
     recorder.append_message(
@@ -174,6 +194,7 @@ def test_consolidate_and_tool_contracts(wired):
     expected = {
         "memory_search", "memory_get", "memory_remember", "memory_correct",
         "memory_forget", "memory_reflect", "memory_consolidate", "memory_followup",
+        "memory_relationship", "memory_self_model", "memory_procedure_propose",
     }
     assert all(has_tool(name) for name in expected)
     specs = {s["function"]["name"]: s["function"] for s in get_specs()}
@@ -186,6 +207,10 @@ def test_consolidate_and_tool_contracts(wired):
     }
     assert specs["memory_reflect"]["parameters"]["required"] == ["content"]
     assert "evidence_ids" in specs["memory_reflect"]["parameters"]["properties"]
+    assert "entity_key" in specs["memory_remember"]["parameters"]["properties"]
+    assert "entity_key" in specs["memory_correct"]["parameters"]["properties"]
+    assert "entity_key" in specs["memory_reflect"]["parameters"]["properties"]
+    assert specs["memory_relationship"]["parameters"]["required"] == ["entity_key"]
 
     capabilities = {
         name: getattr(getattr(memory_tools, name), "__muse_capabilities__")
@@ -199,6 +224,9 @@ def test_consolidate_and_tool_contracts(wired):
     assert capabilities["memory_forget"] == frozenset({Capability.MEMORY_WRITE})
     assert capabilities["memory_consolidate"] == frozenset({Capability.MEMORY_WRITE})
     assert capabilities["memory_followup"] == frozenset({Capability.WRITE})
+    assert capabilities["memory_relationship"] == frozenset({Capability.READ})
+    assert capabilities["memory_self_model"] == frozenset({Capability.READ})
+    assert capabilities["memory_procedure_propose"] == frozenset({Capability.MEMORY_WRITE})
 
 
 def test_tool_argument_errors_are_messages_not_crashes(wired):

@@ -85,6 +85,21 @@ memory:
     fts_min_candidates: 20            # FTS 候选下限
     fts_top_k_factor: 4               # 取回条数不少于 top_k 的多少倍
     fts_pinned_factor: 2              # 取回条数不少于 pinned_limit 的多少倍
+    procedure_top_k: 2                # 每轮最多注入多少条与任务相关的 active 程序记忆
+    procedure_header: "【可参考的程序记忆（SOP；仅 active，作为建议，不授予执行权限）】"
+    quota:                            # 按类型的软硬配额：只影响召回选谁，不改变事实可信度
+      enabled: true
+      kind_caps:                      # 每类在单次按需召回中的上限；缺失类型不限制
+        identity: 2
+        preference: 3
+        fact: 4
+        insight: 2
+        appraisal: 1
+      per_subject_cap: 2              # 同一 subject_key/主题最多占几席；0 表示不限制
+    disclosure:                       # 渐进披露：默认紧凑卡，全文/证据用 memory_get
+      enabled: true
+      content_max_chars: 96           # 紧凑卡中正文摘要的最大字符数
+      hint: "（以下为精简记忆卡，可能过时；需要原文、证据或历史请调用 memory_get(id)。）"
     activation:                       # 激活分：只影响排序，不改事实可信度
       importance_weight: 0.45
       confidence_weight: 0.25
@@ -123,6 +138,35 @@ memory:
     lease_seconds: 300        # 任务租约；超时后可由其他 worker 回收
     retry_after_seconds: 60   # 可重试失败的退避基数（按 attempts 线性增长）
     max_jobs: 20              # muse-memory-worker 一次 drain 的默认预算
+  conflict:
+    enabled: true             # 新写入的事实/偏好做跨记忆语义冲突检查
+    model: ""                 # 留空跟随 llm.model；可单独配便宜模型
+    max_candidates: 8         # 每次最多比较多少条同 scope 现有记忆
+    min_confidence: 0.8       # 低于此置信度只保留在任务结果，不标 disputed
+    max_content_chars: 1000   # 送入检查的单条记忆内容上限
+    max_prompt_chars: 12000   # 检查 prompt 的数据区字符预算
+    allowed_sensitivities: [normal]   # 只有这些敏感级允许发给模型
+  reflection:
+    enabled: true             # 每完成 N 个抽取任务尝试跨 Episode 归纳
+    model: ""                 # 留空跟随 llm.model
+    every_extractions: 6      # 每成功处理多少个抽取任务入队一次反思
+    max_memories: 40          # 一次反思最多看多少条 active 记忆
+    min_independent_episodes: 2   # 归纳至少需要来自几个独立 Episode
+    min_confidence: 0.8       # 低于此置信度不写入
+    max_evidence: 4           # 写入 insight 时最多附多少条原文证据
+    max_content_chars: 1000
+    max_prompt_chars: 12000
+    allowed_sensitivities: [normal]
+  procedures:
+    enabled: true                     # 启用程序记忆（SOP）检索与自动注入
+    allowed_sensitivities: [normal]   # 只有这些敏感级可进入默认上下文/搜索
+    min_evidence: 1                   # 创建草稿至少需要的 supports 原文证据数
+    max_evidence: 8                   # 一次创建/修订最多接受多少条证据
+    max_name_chars: 120
+    max_when_to_use_chars: 800
+    max_body_chars: 16000
+    max_card_chars: 180               # memory_search 紧凑卡中的内容摘要上限
+    min_search_score: 0.05            # 低于此相关度不返回程序记忆
 
 proactive:
   enabled: true

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -205,6 +206,7 @@ def claim_due_job(
     *,
     scope: str | None = None,
     type: str | None = None,
+    types: Iterable[str] | None = None,
     now: str | None = None,
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
 ) -> MemoryJob | None:
@@ -219,6 +221,25 @@ def claim_due_job(
         raise ValueError("worker_id 不能为空")
     if lease_seconds < 1:
         raise ValueError("lease_seconds 必须 >= 1")
+    if type is not None and types is not None:
+        raise ValueError("type 与 types 不能同时指定")
+    if types is not None:
+        if isinstance(types, str):
+            raise ValueError("types 必须是任务类型序列，不是单个字符串")
+        allowed_types = tuple(dict.fromkeys(str(item) for item in types))
+        if not allowed_types:
+            return None
+    elif type is not None:
+        allowed_types = (type,)
+    else:
+        allowed_types = None
+
+    def type_filter(column: str = "type") -> tuple[str, list[Any]]:
+        if allowed_types is None:
+            return "", []
+        placeholders = ", ".join("?" for _ in allowed_types)
+        return f" AND {column} IN ({placeholders})", list(allowed_types)
+
     lease_until = _plus_seconds(now, int(lease_seconds))
     with store.transaction(immediate=True) as conn:
         # 回收之前的 worker 已退出、或已超过租约时间的任务。
@@ -230,9 +251,9 @@ def claim_due_job(
         if scope is not None:
             stale_sql += " AND scope = ?"
             stale_params.append(scope)
-        if type is not None:
-            stale_sql += " AND type = ?"
-            stale_params.append(type)
+        stale_type_sql, stale_type_params = type_filter()
+        stale_sql += stale_type_sql
+        stale_params.extend(stale_type_params)
         for stale in conn.execute(stale_sql, stale_params).fetchall():
             next_status = (
                 "failed"
@@ -253,9 +274,9 @@ def claim_due_job(
         if scope is not None:
             sql += " AND scope = ?"
             params.append(scope)
-        if type is not None:
-            sql += " AND type = ?"
-            params.append(type)
+        due_type_sql, due_type_params = type_filter()
+        sql += due_type_sql
+        params.extend(due_type_params)
         sql += " ORDER BY run_after ASC, created_at ASC, rowid ASC LIMIT 1"
         row = conn.execute(sql, params).fetchone()
         if row is None:

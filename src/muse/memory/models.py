@@ -49,6 +49,12 @@ STATUS_EXPIRED = "expired"
 STATUS_INVALIDATED = "invalidated"
 STATUS_DISPUTED = "disputed"
 
+# 程序记忆（SOP）使用自己的生命周期，不与语义记忆的 active/disputed 混用。
+PROCEDURE_DRAFT = "draft"
+PROCEDURE_ACTIVE = "active"
+PROCEDURE_RETIRED = "retired"
+PROCEDURE_STATUSES = (PROCEDURE_DRAFT, PROCEDURE_ACTIVE, PROCEDURE_RETIRED)
+
 
 def now_iso() -> str:
     """当前 UTC 时间的 ISO-8601 字符串（秒级）"""
@@ -105,6 +111,35 @@ class MemoryItem:
         elif meta is None:
             payload["meta"] = {}
         return cls(**payload)
+
+
+@dataclass
+class Procedure:
+    """一条程序记忆（SOP 草稿/生效流程）。
+
+    正文是“怎么做”的建议性步骤，不是可自动执行的技能；是否执行仍归工具策略/
+    审批层。证据与语义记忆共用 ``memory_evidence``（target_kind='procedure'）。
+    """
+
+    id: str
+    scope: str = "default"
+    name: str = ""
+    when_to_use: str = ""
+    body_md: str = ""
+    version: int = 1
+    status: str = PROCEDURE_DRAFT
+    supersedes_id: str | None = None
+    success_count: int = 0
+    failure_count: int = 0
+    last_used_at: str | None = None
+    created_at: str = field(default_factory=now_iso)
+    updated_at: str = field(default_factory=now_iso)
+    keywords: str = ""
+    sensitivity: str = "normal"
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 class MemoryStore(Protocol):

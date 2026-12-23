@@ -293,9 +293,11 @@ def main(argv: list[str] | None = None) -> None:
         # 下次启动/退出或手动执行 `muse-memory-worker` 时继续。
         def _catch_up_memory() -> None:
             try:
-                from muse.memory.worker import MemoryWorker
+                from muse.memory.worker import build_memory_worker
 
-                MemoryWorker(store=recorder.store).drain(scope="default", max_jobs=1)
+                build_memory_worker(store=recorder.store).drain(
+                    scope="default", max_jobs=1
+                )
             except Exception:
                 pass
 
@@ -396,9 +398,11 @@ def main(argv: list[str] | None = None) -> None:
         if episode_id is not None and not args.no_memory_worker:
             # 会话结束是抽取触发器；只处理一项，积压留给下次启动或手动 worker。
             try:
-                from muse.memory.worker import MemoryWorker
+                from muse.memory.worker import build_memory_worker
 
-                MemoryWorker(store=recorder.store).drain(scope="default", max_jobs=1)
+                build_memory_worker(store=recorder.store).drain(
+                    scope="default", max_jobs=1
+                )
             except Exception:
                 pass
 

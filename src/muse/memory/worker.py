@@ -21,16 +21,24 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from muse import config as muse_config
-from muse.memory.episodes import EpisodeRecorder, episode_content_hash
+from muse.memory.episodes import EpisodeRecorder, episode_content_hash, list_evidence
 from muse.memory.extractor import ExtractionBatch, MemoryExtractor
 from muse.memory.jobs import (
     JobLeaseLostError,
     MemoryJob,
     claim_due_job,
+    enqueue_job,
     fail_job,
     finish_job,
+    list_jobs,
 )
-from muse.memory.models import now_iso
+from muse.memory.kinds import CONFLICTABLE_KINDS, kind_of
+from muse.memory.models import STATUS_ACTIVE, MemoryItem, now_iso
+from muse.memory.semantic_review import (
+    ReflectionBatch,
+    SemanticConflictDetector,
+    SemanticReflectionProposer,
+)
 from muse.memory.service import EvidenceRef, MemoryService
 
 HANDLER_VERSION = "muse.memory.worker.extract_episode.v1"
@@ -224,6 +232,7 @@ class ExtractEpisodeHandler:
                     evidence=refs,
                     source=f"extract_episode:{job.id}",
                     meta=meta,
+                    entity_key=getattr(candidate, "entity_key", None),
                 )
             except ValueError as exc:
                 status = "rejected"
@@ -247,12 +256,13 @@ class ExtractEpisodeHandler:
                 {
                     "index": index,
                     "kind": candidate.kind,
+                    "entity_key": getattr(candidate, "entity_key", None),
                     "status": status,
                     "memory_id": memory_id,
                     "reason": reason,
                 }
             )
-        return {
+        result = {
             "episode_id": episode.id,
             "content_hash": digest,
             "candidates": len(batch.candidates),
@@ -264,6 +274,376 @@ class ExtractEpisodeHandler:
             "schema_version": batch.schema_version,
             "extractor_version": batch.extractor_version,
             "handler_version": HANDLER_VERSION,
+        }
+        reflection_job_id = _maybe_enqueue_reflection(
+            store, job.scope, now=self.now()
+        )
+        if reflection_job_id:
+            result["reflection_job_id"] = reflection_job_id
+        return result
+
+
+def _maybe_enqueue_reflection(
+    store: Any, scope: str, *, now: str
+) -> str | None:
+    """每成功完成 N 个抽取任务排一次跨 Episode 反思，不覆盖未完成任务。"""
+    cfg = muse_config.CONFIG.memory.reflection
+    if not cfg.enabled:
+        return None
+    every = max(1, int(cfg.every_extractions))
+    completed = len(
+        list_jobs(store, scope=scope, type="extract_episode", status="done", limit=1_000_000)
+    ) + 1  # 当前任务还在 running，尚未计入 done
+    if completed % every != 0:
+        return None
+    for active_status in ("pending", "running"):
+        if list_jobs(
+            store, scope=scope, type="reflect_scope", status=active_status, limit=1
+        ):
+            return None
+    generation = completed // every
+    job = enqueue_job(
+        store,
+        "reflect_scope",
+        scope,
+        dedupe_key=f"reflect_scope:{generation}",
+        meta={"generation": generation, "completed_extractions": completed},
+        now=now,
+    )
+    return job.id
+
+
+class ResolveScopeHandler:
+    """对一条 active 事实/偏好做 LLM 语义复审，冲突只标 disputed。"""
+
+    job_type = "resolve_scope"
+
+    def __init__(self, detector: Any | None = None, *, now=now_iso) -> None:
+        self.detector = SemanticConflictDetector() if detector is None else detector
+        self.now = now
+
+    @staticmethod
+    def _eligible(
+        item: MemoryItem,
+        *,
+        anchor_id: str,
+        allowed_sensitivities: set[str],
+    ) -> bool:
+        return (
+            item.id != anchor_id
+            and item.status == STATUS_ACTIVE
+            and kind_of(item) in CONFLICTABLE_KINDS
+            and (item.sensitivity or "normal") in allowed_sensitivities
+        )
+
+    def _candidates(
+        self, store: Any, service: MemoryService, anchor: MemoryItem, *, scope: str
+    ) -> list[MemoryItem]:
+        cfg = muse_config.CONFIG.memory.conflict
+        allowed = set(cfg.allowed_sensitivities)
+        found: dict[str, MemoryItem] = {}
+        for item in service.search(
+            anchor.content,
+            scope=scope,
+            include_disputed=False,
+            limit=max(cfg.max_candidates * 2, 16),
+        ):
+            if self._eligible(item, anchor_id=anchor.id, allowed_sensitivities=allowed):
+                found[item.id] = item
+        if len(found) < cfg.max_candidates:
+            rest = [
+                item
+                for item in store.list(include_inactive=False, scope=scope)
+                if item.id not in found
+                and self._eligible(
+                    item, anchor_id=anchor.id, allowed_sensitivities=allowed
+                )
+            ]
+            rest.sort(
+                key=lambda item: (
+                    int(item.importance or 0),
+                    item.updated_at or item.created_at or "",
+                ),
+                reverse=True,
+            )
+            for item in rest:
+                found[item.id] = item
+                if len(found) >= cfg.max_candidates:
+                    break
+        return list(found.values())[: cfg.max_candidates]
+
+    def handle(self, store: Any, job: MemoryJob) -> dict[str, Any]:
+        if not job.target_id:
+            raise PermanentJobError("resolve_scope 缺少 target_id")
+        service = MemoryService(store, scope=job.scope, now=self.now)
+        now = self.now()
+        anchor = store.get_scoped(job.target_id, job.scope)
+        if anchor is None:
+            return {"anchor_id": job.target_id, "status": "missing", "marked": 0}
+        service.expire_due(scope=job.scope, now=now)
+        anchor = store.get_scoped(job.target_id, job.scope)
+        cfg = muse_config.CONFIG.memory.conflict
+        if (
+            anchor is None
+            or anchor.status != STATUS_ACTIVE
+            or kind_of(anchor) not in CONFLICTABLE_KINDS
+            or (anchor.sensitivity or "normal") not in set(cfg.allowed_sensitivities)
+        ):
+            return {"anchor_id": job.target_id, "status": "skipped", "marked": 0}
+        candidates = self._candidates(store, service, anchor, scope=job.scope)
+        if not candidates:
+            return {
+                "anchor_id": anchor.id,
+                "status": "no_candidates",
+                "candidates": 0,
+                "detected": 0,
+                "marked": 0,
+                "outcomes": [],
+                "rejected": [],
+            }
+        batch = self.detector.detect(anchor, candidates)
+        allowed_ids = {item.id for item in candidates}
+        outcomes: list[dict[str, Any]] = []
+        marked = 0
+        for finding in sorted(batch.conflicts, key=lambda item: item.confidence, reverse=True):
+            if finding.confidence < cfg.min_confidence:
+                outcomes.append(
+                    {
+                        "memory_id": finding.memory_id,
+                        "status": "below_threshold",
+                        "confidence": finding.confidence,
+                    }
+                )
+                continue
+            if finding.memory_id not in allowed_ids:
+                outcomes.append(
+                    {"memory_id": finding.memory_id, "status": "invalid_candidate"}
+                )
+                continue
+            try:
+                changed = service.mark_semantic_conflict(
+                    anchor.id,
+                    finding.memory_id,
+                    reason=finding.reason,
+                    confidence=finding.confidence,
+                    job_id=job.id,
+                    scope=job.scope,
+                )
+            except KeyError:
+                changed = False
+            outcomes.append(
+                {
+                    "memory_id": finding.memory_id,
+                    "status": "marked_disputed" if changed else "not_active",
+                    "confidence": finding.confidence,
+                }
+            )
+            if changed:
+                marked += 1
+        return {
+            "anchor_id": anchor.id,
+            "status": "checked",
+            "candidates": len(candidates),
+            "detected": len(batch.conflicts),
+            "marked": marked,
+            "outcomes": outcomes,
+            "rejected": list(batch.rejected),
+            "model": batch.model,
+            "prompt_version": batch.prompt_version,
+            "schema_version": batch.schema_version,
+        }
+
+
+def _select_evidence(
+    memories: list[MemoryItem],
+    evidence_by_memory: Mapping[str, list[Any]],
+    *,
+    memory_ids: tuple[str, ...],
+    limit: int,
+) -> list[Any]:
+    """每个 Episode 先取一条，再补齐；保证独立来源不会被同 Episode 挤掉。"""
+    chosen: list[Any] = []
+    seen_episodes: set[str] = set()
+    for memory_id in memory_ids:
+        for evidence in evidence_by_memory.get(memory_id, []):
+            if evidence.relation != "supports" or not evidence.episode_id:
+                continue
+            if evidence.episode_id in seen_episodes:
+                continue
+            seen_episodes.add(evidence.episode_id)
+            chosen.append(evidence)
+            if len(chosen) >= limit:
+                return chosen
+    seen_ids = {(e.episode_id, e.message_id, e.quote) for e in chosen}
+    for memory_id in memory_ids:
+        for evidence in evidence_by_memory.get(memory_id, []):
+            if evidence.relation != "supports" or not evidence.episode_id:
+                continue
+            key = (evidence.episode_id, evidence.message_id, evidence.quote)
+            if key in seen_ids:
+                continue
+            seen_ids.add(key)
+            chosen.append(evidence)
+            if len(chosen) >= limit:
+                return chosen
+    return chosen
+
+
+class ReflectScopeHandler:
+    """在多个 Episode 上归纳 insight；不足两条独立依据就不写入。"""
+
+    job_type = "reflect_scope"
+
+    def __init__(self, proposer: Any | None = None, *, now=now_iso) -> None:
+        self.proposer = SemanticReflectionProposer() if proposer is None else proposer
+        self.now = now
+
+    def handle(self, store: Any, job: MemoryJob) -> dict[str, Any]:
+        cfg = muse_config.CONFIG.memory.reflection
+        if not cfg.enabled:
+            return {"status": "disabled", "written": 0}
+        service = MemoryService(store, scope=job.scope, now=self.now)
+        now = self.now()
+        service.expire_due(scope=job.scope, now=now)
+        allowed = set(cfg.allowed_sensitivities)
+        candidates = [
+            item
+            for item in service.list(scope=job.scope)
+            if item.status == STATUS_ACTIVE
+            and kind_of(item) in CONFLICTABLE_KINDS
+            and (item.sensitivity or "normal") in allowed
+        ]
+        candidates.sort(
+            key=lambda item: (
+                int(item.importance or 0),
+                item.updated_at or item.created_at or "",
+            ),
+            reverse=True,
+        )
+        memories: list[MemoryItem] = []
+        evidence_by_memory: dict[str, list[Any]] = {}
+        for item in candidates:
+            evidence = [
+                e
+                for e in list_evidence(store, item.id)
+                if e.relation == "supports" and e.episode_id
+            ]
+            if not evidence:
+                continue
+            memories.append(item)
+            evidence_by_memory[item.id] = evidence
+            if len(memories) >= cfg.max_memories:
+                break
+        episodes = {
+            e.episode_id
+            for rows in evidence_by_memory.values()
+            for e in rows
+            if e.episode_id
+        }
+        # 门槛是独立 Episode 数，而不是记忆条数：同一条偏好被两个
+        # Episode 分别支持，也是可用的稳定证据。
+        if len(episodes) < cfg.min_independent_episodes:
+            return {
+                "status": "insufficient_evidence",
+                "memories": len(memories),
+                "episodes": len(episodes),
+                "written": 0,
+                "outcomes": [],
+                "rejected": [],
+            }
+        batch = self.proposer.propose(memories, evidence_by_memory)
+        if not isinstance(batch, ReflectionBatch):
+            raise TypeError("reflection proposer.propose() 必须返回 ReflectionBatch")
+        memory_by_id = {item.id: item for item in memories}
+        outcomes: list[dict[str, Any]] = []
+        rejected: list[dict[str, Any]] = list(batch.rejected)
+        written_count = 0
+        for index, proposal in enumerate(batch.proposals):
+            if proposal.confidence < cfg.min_confidence:
+                rejected.append(
+                    {"index": index, "proposal": proposal.content, "reason": "低于置信度阈值"}
+                )
+                continue
+            if not all(mid in memory_by_id for mid in proposal.memory_ids):
+                rejected.append(
+                    {"index": index, "proposal": proposal.content, "reason": "依据记忆不在本轮输入"}
+                )
+                continue
+            chosen = _select_evidence(
+                memories,
+                evidence_by_memory,
+                memory_ids=proposal.memory_ids,
+                limit=cfg.max_evidence,
+            )
+            independent = {e.episode_id for e in chosen if e.episode_id}
+            if len(independent) < cfg.min_independent_episodes:
+                rejected.append(
+                    {
+                        "index": index,
+                        "proposal": proposal.content,
+                        "reason": f"独立 Episode 仅 {len(independent)} 个，低于门槛",
+                    }
+                )
+                continue
+            refs = [
+                EvidenceRef(
+                    message_id=e.message_id,
+                    quote=e.quote,
+                    relation="supports",
+                    source_kind=e.source_kind,
+                    observed_at=e.observed_at,
+                    episode_id=e.episode_id,
+                )
+                for e in chosen
+            ]
+            meta = {
+                "origin": "auto_reflection",
+                "job_id": job.id,
+                "proposal_index": index,
+                "derived_from": list(proposal.memory_ids),
+                "model": getattr(batch, "model", ""),
+                "prompt_version": getattr(batch, "prompt_version", ""),
+                "schema_version": getattr(batch, "schema_version", ""),
+                "handler_version": "muse.memory.worker.reflect_scope.v1",
+                "independent_episodes": len(independent),
+            }
+            try:
+                result = service.remember(
+                    proposal.content,
+                    kind="insight",
+                    scope=job.scope,
+                    importance=proposal.importance,
+                    confidence=proposal.confidence,
+                    evidence=refs,
+                    source=f"reflect_scope:{job.id}",
+                    meta=meta,
+                )
+            except ValueError as exc:
+                rejected.append(
+                    {"index": index, "proposal": proposal.content, "reason": str(exc)}
+                )
+                continue
+            outcomes.append(
+                {
+                    "index": index,
+                    "status": result.action,
+                    "memory_id": result.item.id,
+                    "memory_ids": list(proposal.memory_ids),
+                    "independent_episodes": len(independent),
+                }
+            )
+            written_count += 1
+        return {
+            "status": "checked",
+            "memories": len(memories),
+            "episodes": len(episodes),
+            "proposals": len(batch.proposals),
+            "written": written_count,
+            "outcomes": outcomes,
+            "rejected": rejected,
+            "model": getattr(batch, "model", ""),
+            "prompt_version": getattr(batch, "prompt_version", ""),
+            "schema_version": getattr(batch, "schema_version", ""),
         }
 
 
@@ -313,18 +693,15 @@ class MemoryWorker:
         self.handlers[job_type] = handler
 
     def _claim(self, scope: str | None, now: str) -> MemoryJob | None:
-        for job_type in self.handlers:
-            job = claim_due_job(
-                self.store,
-                self.worker_id,
-                scope=scope,
-                type=job_type,
-                now=now,
-                lease_seconds=self.lease_seconds,
-            )
-            if job is not None:
-                return job
-        return None
+        # 多类任务统一按到期时间竞选，避免高频的 extract 任务饿死反思/审校。
+        return claim_due_job(
+            self.store,
+            self.worker_id,
+            scope=scope,
+            types=tuple(self.handlers),
+            now=now,
+            lease_seconds=self.lease_seconds,
+        )
 
     def _record_failure(
         self, job: MemoryJob, error: str, *, permanent: bool
@@ -424,6 +801,49 @@ class MemoryWorker:
         return outcomes
 
 
+def build_memory_worker(
+    store: Any | None = None,
+    *,
+    extractor: Any | None = None,
+    conflict_detector: Any | None = None,
+    reflection_proposer: Any | None = None,
+    handlers: Mapping[str, JobHandler] | None = None,
+    now=now_iso,
+    worker_id: str | None = None,
+    lease_seconds: int | None = None,
+    retry_after_seconds: int | None = None,
+) -> MemoryWorker:
+    """按配置装配 worker；测试仍可只传自定义 handlers 或直接实例化。"""
+    if handlers is not None:
+        return MemoryWorker(
+            store,
+            handlers=handlers,
+            now=now,
+            worker_id=worker_id,
+            lease_seconds=lease_seconds,
+            retry_after_seconds=retry_after_seconds,
+        )
+    worker = MemoryWorker(
+        store,
+        handlers={},
+        now=now,
+        worker_id=worker_id,
+        lease_seconds=lease_seconds,
+        retry_after_seconds=retry_after_seconds,
+    )
+    worker.register_handler("extract_episode", ExtractEpisodeHandler(extractor, now=now))
+    memory_cfg = muse_config.CONFIG.memory
+    if memory_cfg.conflict.enabled:
+        worker.register_handler(
+            "resolve_scope", ResolveScopeHandler(conflict_detector, now=now)
+        )
+    if memory_cfg.reflection.enabled:
+        worker.register_handler(
+            "reflect_scope", ReflectScopeHandler(reflection_proposer, now=now)
+        )
+    return worker
+
+
 def _build_parser() -> argparse.ArgumentParser:
     worker_cfg = muse_config.CONFIG.memory.worker
     parser = argparse.ArgumentParser(
@@ -453,7 +873,7 @@ def main(argv: list[str] | None = None) -> int:
     supplied_db = bool(args.db)
     store = SqliteMemoryStore(Path(args.db)) if supplied_db else get_store()
     try:
-        worker = MemoryWorker(
+        worker = build_memory_worker(
             store,
             lease_seconds=args.lease_seconds,
             retry_after_seconds=args.retry_after_seconds,

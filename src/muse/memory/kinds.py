@@ -52,9 +52,11 @@ LINK_RELATIONS = frozenset(
         "same_event",
         "same_day",
         "related_to",
+        "about",
     }
 )
 SENSITIVITIES = frozenset({"normal", "private", "local_only"})
+CONFLICTABLE_KINDS = frozenset({"identity", "preference", "fact"})
 
 
 def validate_kind(kind: str) -> str:

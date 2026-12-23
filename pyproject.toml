@@ -1,11 +1,11 @@
 [project]
 name = "muse"
 version = "0.1.0"
-description = "A small personal AI agent runtime: tool calling, plugins, memory, hybrid RAG and evaluation."
+description = "Muse — a configurable Personal Agent with long-term memory, tools, proactive tasks and evaluation."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "YechoY" }]
-keywords = ["ai-agent", "agent-runtime", "rag", "memory", "mcp", "llm", "evaluation", "python"]
+keywords = ["personal-agent", "ai-agent", "memory", "proactive", "rag", "mcp", "llm", "evaluation", "python"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -38,6 +38,7 @@ muse-eval-reliability = "muse.eval.reliability:main"
 muse-eval-proactive = "muse.eval.proactive:main"
 muse-eval-memory-loop = "muse.eval.memory_loop:main"
 muse-eval-memory-extract = "muse.eval.memory_extract:main"
+muse-eval-memory-semantic = "muse.eval.memory_semantic:main"
 muse-proactive = "muse.app.proactive_cli:main"
 muse-memory-index = "muse.memory.vectors:main"
 muse-memory = "muse.memory.portable:main"

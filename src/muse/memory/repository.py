@@ -164,3 +164,31 @@ def authoritative_observations(
         [*sources, *ids],
     ).fetchall()
     return [row["observed_at"] for row in rows]
+
+
+def entity_keys_for_memory(
+    conn: Any, scope: str, memory_id: str
+) -> list[str]:
+    """返回某条记忆通过 ``about`` 边关联的实体键（按写入顺序）。"""
+    rows = conn.execute(
+        """SELECT to_id FROM memory_links
+            WHERE scope = ? AND from_kind = 'memory' AND from_id = ?
+              AND to_kind = 'entity' AND relation = 'about'
+            ORDER BY created_at ASC, rowid ASC""",
+        (scope, memory_id),
+    ).fetchall()
+    return [row["to_id"] for row in rows]
+
+
+def memory_ids_for_entity(
+    conn: Any, scope: str, entity_key: str
+) -> list[str]:
+    """返回当前通过 ``about`` 边关联到某实体的记忆 id（按写入顺序）。"""
+    rows = conn.execute(
+        """SELECT from_id FROM memory_links
+            WHERE scope = ? AND from_kind = 'memory' AND to_kind = 'entity'
+              AND to_id = ? AND relation = 'about'
+            ORDER BY created_at ASC, rowid ASC""",
+        (scope, entity_key),
+    ).fetchall()
+    return [row["from_id"] for row in rows]
