@@ -37,43 +37,52 @@ def collect_stream(
     builders: dict[int, _ToolCallBuilder] = {}
     usage: Any = None
 
-    for chunk in stream:
-        chunk_usage = getattr(chunk, "usage", None)
-        if chunk_usage is not None:
-            usage = chunk_usage
-        choices = getattr(chunk, "choices", None) or []
-        if not choices:
-            # 像 OpenAI 那样 usage 单独放在一个 choices=[] 的尾包里
-            continue
-        delta = getattr(choices[0], "delta", None)
-        if delta is None:
-            continue
-        text = getattr(delta, "content", None)
-        if text:
-            content_parts.append(text)
-            if on_token is not None:
-                on_token(text)
-        # 思考内容：Qwen/DeepSeek 等走 reasoning_content；有的网关叫 reasoning。
-        # 只用于展示和观测，不进 messages，也不回传给模型。
-        reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
-        if reasoning:
-            reasoning_parts.append(reasoning)
-            if on_reasoning is not None:
-                on_reasoning(reasoning)
-        for tc in getattr(delta, "tool_calls", None) or []:
-            index = getattr(tc, "index", 0) or 0
-            builder = builders.setdefault(index, _ToolCallBuilder(index))
-            tc_id = getattr(tc, "id", None)
-            if tc_id and not builder.id:
-                builder.id = tc_id
-            fn = getattr(tc, "function", None)
-            if fn is not None:
-                name = getattr(fn, "name", None)
-                if name and not builder.name:
-                    builder.name = name
-                args = getattr(fn, "arguments", None)
-                if args:
-                    builder.arguments += args
+    try:
+        for chunk in stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage = chunk_usage
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                # 像 OpenAI 那样 usage 单独放在一个 choices=[] 的尾包里
+                continue
+            delta = getattr(choices[0], "delta", None)
+            if delta is None:
+                continue
+            text = getattr(delta, "content", None)
+            if text:
+                content_parts.append(text)
+                if on_token is not None:
+                    on_token(text)
+            # 思考内容：Qwen/DeepSeek 等走 reasoning_content；有的网关叫 reasoning。
+            # 只用于展示和观测，不进 messages，也不回传给模型。
+            reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if reasoning:
+                reasoning_parts.append(reasoning)
+                if on_reasoning is not None:
+                    on_reasoning(reasoning)
+            for tc in getattr(delta, "tool_calls", None) or []:
+                index = getattr(tc, "index", 0) or 0
+                builder = builders.setdefault(index, _ToolCallBuilder(index))
+                tc_id = getattr(tc, "id", None)
+                if tc_id and not builder.id:
+                    builder.id = tc_id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    name = getattr(fn, "name", None)
+                    if name and not builder.name:
+                        builder.name = name
+                    args = getattr(fn, "arguments", None)
+                    if args:
+                        builder.arguments += args
+    finally:
+        # 流可能被取消/异常中断而没有消费完；显式关闭底层连接。
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     tool_calls = [
         SimpleNamespace(

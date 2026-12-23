@@ -1,6 +1,6 @@
 # 评测
 
-这里记录 README 中各项数字的来源、判定方式与复现命令。所有数据集由项目自建；结果只对应当前数据、模型和版本。最近全量测试：2026-12-23，**300 passed**。
+这里记录 README 中各项数字的来源、判定方式与复现命令。所有数据集由项目自建；结果只对应当前数据、模型和版本。最近全量测试：2026-12-23，**368 passed**。
 
 环境：Windows 11 · Python 3.13 · 单机；BM25 与 SQLite 在本地，embedding / rerank 走云端 API。原始报告在 `reports/`，评测数据在 `data/`，两个目录均不入库。
 
@@ -108,7 +108,7 @@ RAGAS 0.4.4，裁判 `qwen4-max`：
 - 用量：冲突 8,167 tokens / 15.8 秒；反思 4,336 tokens / 6.1 秒
 - 报告：`reports/memory_semantic_2026-12-23_1304.json`
 
-相关确定性回归：`tests/test_memory*.py` 覆盖 Episode、证据、冲突到 TTL 传播、worker、召回预算、关系投影、语义审校、程序记忆与工具契约。全量 **300 passed**。
+相关确定性回归：`tests/test_memory*.py` 覆盖 Episode、证据、冲突到 TTL 传播、worker、召回预算、关系投影、语义审校、程序记忆与工具契约。全量 **368 passed**。
 
 ## 行为合约
 
@@ -121,7 +121,7 @@ RAGAS 0.4.4，裁判 `qwen4-max`：
 - 预算/步数 2 条：token 超预算、达到最大步数后正常结束
 - 上下文压缩 1 条：摘要锚点进入下一次请求
 
-结果：**10/10**；报告默认写入 `reports/agent_reliability_<时间>.json`，`--check` 在任一断言失败时返回非 0。`tests/test_steering.py` 另有 5 条覆盖运行中补充消息的队列与注入。
+结果：**10/10**；报告默认写入 `reports/agent_reliability_<时间>.json`，`--check` 在任一断言失败时返回非 0。相关回归：`tests/test_steering.py` 7 条（运行中补充的队列与注入）、`tests/test_cli_chat.py` 45 条（会话、命令与补全、取消/补充、流式与重排、历史等）、`tests/test_cli_reflow.py` 4 条（窗口重排与钩子）、`tests/test_cli_entry.py` 11 条（入口参数路由与启动）、`tests/test_stream.py` 覆盖流关闭与取消边界。
 
 ### 主动任务（`muse.eval.proactive`）
 

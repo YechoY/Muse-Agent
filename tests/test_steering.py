@@ -1,6 +1,6 @@
 """运行中补充消息：线程安全队列 + 循环在安全边界注入，不另开一局。"""
 
-from threading import Thread
+from threading import Event, Thread
 from time import sleep
 
 import io
@@ -135,3 +135,29 @@ def test_steering_blank_lines_are_ignored(fake_llm):
 
     assert result.steered == 0
     assert result.reason == "final_answer"
+
+
+def test_cancel_before_model_call_preserves_queued_steering(fake_llm):
+    """取消检查在 drain 之前：排队的补充不能从 inbox 消失。"""
+    fake = fake_llm([make_response(content="不该被调用")])
+    inbox = SteeringInbox()
+    assert inbox.put("还没发出的补充")
+    cancel = Event()
+    cancel.set()
+    messages = _messages()
+    seen: list[str] = []
+
+    result = run_agent(
+        messages,
+        steering_inbox=inbox,
+        on_steer=seen.append,
+        cancel_event=cancel,
+    )
+
+    assert result.reason == "cancelled"
+    assert fake.calls == []
+    assert inbox.pending == 1
+    assert inbox.drain() == ["还没发出的补充"]
+    assert seen == []
+    assert not any("还没发出的补充" in str(m.get("content")) for m in messages)
+    inbox.close()

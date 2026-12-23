@@ -10,12 +10,21 @@
 uv sync --all-groups
 cp .env.example .env          # Windows: copy .env.example .env
 # .env 只放密钥：必填 LLM_API_KEY；RAG 另需 RAG_EMBEDDING_API_KEY、RAG_RERANK_API_KEY；插件按需 API_PROVIDER_KEY
-uv run python main.py
+uv run muse                      # 常驻终端对话（TTY 下默认启用）
+uv run muse --new work           # 新建命名会话
+uv run muse -s work              # 继续已有会话
+uv run muse --list-sessions      # 列出已保存会话
 ```
 
-主对话不需要装任何 Agent 框架。想用现有虚拟环境而不经 uv：设 `$env:PYTHONPATH="src"` 后运行 `python main.py`。
+`uv run python main.py` 仍可用；非 TTY 环境会自动使用 `--plain` 的纯文本 REPL，也可手动指定。常驻终端使用 `prompt-toolkit==3.0.53`；升级后需在真实终端验证启动、发送、调整窗口宽度和退出。
 
-运行中直接输入一行新消息回车，它会在下一个安全边界并入当前任务，并显示 `↳ 收到补充（会在当前任务中继续处理）`。输入 `exit` / `quit` 退出；`Ctrl+C` 中断并保存已有对话。
+常驻终端直接在当前终端运行，不进入全屏，也不覆盖终端背景；滚动、选中复制和搜索继续使用终端自身能力。回复流式输出，窗口宽度变化时会重新折行；思考过程、工具调用和结果可实时显示。
+
+- `Enter` 发送，`Shift+Enter` 换行（无法识别 `Shift` 的终端可用 `Ctrl+J`）；`↑/↓` 在首行/末行时翻历史。输入 `/` 打开命令菜单，`↑/↓` 选择，`Tab` 补全，`Enter` 执行无参数命令或补全带参数命令。
+- 回复过程中输入普通文本并回车会入队，在下一个安全边界并入当前任务。`Esc` 或 `/stop` 停止当前任务；运行中 `Ctrl+C` 同样会停止。空闲时 `Ctrl+C` 1.5 秒内按两次退出；`Ctrl+D`、`/exit` 或 `exit` 退出。
+- `/help` 查看命令；`/sessions` 查看会话，`/resume <id>` 切换，`/rename <新id>` 重命名，`/new [id]` 新建，`/export [路径]` 导出 Markdown，`/delete <会话id>` 删除（按 `Enter` 或 `y` 确认，按 `Esc` 取消，不能删除当前会话）；`/status` 查看状态，`/thinking [on|off]` 开关思考过程，`/stop` 停止当前任务。`/retry` 把上一条用户消息填回输入框，编辑后按 `Enter` 重新发送；旧回复不会从终端回滚，历史不回退。
+- 命令历史保存在 `data/cli_history.jsonl`，最多 200 条。`--hide-thinking` 可在启动时关闭思考过程显示；`NO_COLOR=1` 关闭颜色输出。
+- `--plain` 使用旧纯文本 REPL：运行中可输入一行新消息，在下一个安全边界并入当前任务；不支持本节常驻终端的命令菜单、会话命令等交互式功能。
 
 `data/` 与 `reports/` 为本地数据目录，不入库；确定性单测不依赖它们。
 

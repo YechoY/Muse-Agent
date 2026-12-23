@@ -1,6 +1,7 @@
 """Agent Loop：ReAct模式"""
 
 import json
+from threading import Event
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -28,8 +29,13 @@ from muse.llm import client
 
 
 RunReason = Literal[
-    "final_answer", "max_steps", "budget_exceeded", "timeout", "error", "awaiting_approval"
+    "final_answer", "max_steps", "budget_exceeded", "timeout", "error", "awaiting_approval",
+    "cancelled",
 ]
+
+
+class _RunCancelled(Exception):
+    """由用户停止（/stop、Ctrl+C）触发的内部控制流异常。"""
 
 
 def _should_retry(exc: Exception) -> bool:
@@ -80,6 +86,7 @@ def run_agent(
     steering_inbox: Any = None,
     on_steer: Callable[[str], None] | None = None,
     tool_gate: Callable[[str, dict[str, Any], str], ToolAuthorization | PendingToolAction | None] | None = None,
+    cancel_event: Event | None = None,
 ) -> RunResult:
     """跑一轮 agent；返回的 RunResult 带 run_id、检索诊断和注入的补充消息数。
 
@@ -99,6 +106,7 @@ def run_agent(
         steering_inbox=steering_inbox,
         on_steer=on_steer,
         tool_gate=tool_gate,
+        cancel_event=cancel_event,
         run_id=run_id,
         retrievals=retrievals,
         steered_counter=steered_counter,
@@ -121,6 +129,7 @@ def _run_agent(
     run_id: str = "",
     retrievals: list[dict[str, Any]] | None = None,
     steered_counter: list[int] | None = None,
+    cancel_event: Event | None = None,
 ) -> RunResult:
     """跑完一轮 agent 对话，返回结果，messages 会被就地追加
 
@@ -175,6 +184,15 @@ def _run_agent(
     last_signature: tuple | None = None
     repeat_count = 0
     for step in range(1,MAX_STEPS+1):
+        # 先检查取消，再取补充消息：用户停止后，排队中的消息仍留在 inbox，
+        # 下一次运行还能接着用，不能因为提前 drain 而凭空消失。
+        if cancel_event is not None and cancel_event.is_set():
+            log_event({"event": "run_end", "run_id": run_id, "steps": step - 1, "reason": "cancelled"})
+            return RunResult(
+                reply="", steps=step - 1, reason="cancelled",
+                prompt_tokens=total_prompt, completion_tokens=total_completion,
+                latency_ms=round(total_latency, 1), summary=summary,
+            )
         # 安全边界之一：新的模型调用前。工具调用批次不会在这里被打断。
         _drain_steering(step)
         if total_prompt + total_completion >= MAX_TOKENS:
@@ -234,6 +252,13 @@ def _run_agent(
         start = time.perf_counter()
         attempt = 0
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "cancelled"})
+                return RunResult(
+                    reply="", steps=step, reason="cancelled",
+                    prompt_tokens=total_prompt, completion_tokens=total_completion,
+                    latency_ms=round(total_latency, 1), summary=summary,
+                )
             emitted = False
             stream_done = False
 
@@ -242,6 +267,8 @@ def _run_agent(
                     return
                 nonlocal emitted
                 emitted = True
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RunCancelled()
                 on_token(text)
 
             def _emit_reasoning(text: str) -> None:
@@ -250,6 +277,8 @@ def _run_agent(
                 if on_reasoning is None:
                     return
                 emitted = True
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _RunCancelled()
                 on_reasoning(text)
 
             try:
@@ -282,6 +311,13 @@ def _run_agent(
                     msg, usage = collect_stream(stream, _emit, _emit_reasoning)
                     stream_done = True
                 break
+            except _RunCancelled:
+                log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "cancelled"})
+                return RunResult(
+                    reply="", steps=step, reason="cancelled",
+                    prompt_tokens=total_prompt, completion_tokens=total_completion,
+                    latency_ms=round(total_latency, 1), summary=summary,
+                )
             except Exception as exc:
                 # 流式请求中途断开：只要已经输出过 token（或整条流已经读完只是后处理失败），
                 # 就别重试重放，否则用户会看到半截回答被重复拼接一遍。
@@ -315,13 +351,26 @@ def _run_agent(
                         latency_ms=round(total_latency, 1),
                         summary=summary,
                     )
-                time.sleep(backoff)
+                if cancel_event is not None:
+                    if cancel_event.wait(backoff):
+                        continue
+                else:
+                    time.sleep(backoff)
         latency_ms = round((time.perf_counter()-start)*1000, 1)
 
         total_latency += latency_ms
         if usage:
             total_prompt += usage.prompt_tokens
             total_completion += usage.completion_tokens
+        # 完整回答已经拿到时，取消不应吞掉它（下面的最终回答分支会先落历史）。
+        # 只有模型还想调用工具时，才在这里按取消处理，阻止继续执行。
+        if msg.tool_calls and cancel_event is not None and cancel_event.is_set():
+            log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "cancelled"})
+            return RunResult(
+                reply="", steps=step, reason="cancelled",
+                prompt_tokens=total_prompt, completion_tokens=total_completion,
+                latency_ms=round(total_latency, 1), summary=summary,
+            )
         # 预算只作为「还能不能发起下一次模型调用」的门槛：
         # 已经拿到的最终答案照常返回，不因为最后一次调用超出预算就丢掉
         if not msg.tool_calls and total_prompt + total_completion > MAX_TOKENS:
@@ -357,7 +406,11 @@ def _run_agent(
             })
             # 安全边界之二：最终回答刚结束。如果用户在这期间又补充了消息，
             # 视为同一任务继续；还有步数预算就继续跑，而不是把它丢到下一轮。
-            if step < MAX_STEPS:
+            # 已经完整回答后到达的取消不再吞结果，也不取补充消息，留给下一次运行。
+            if (
+                (cancel_event is None or not cancel_event.is_set())
+                and step < MAX_STEPS
+            ):
                 if _drain_steering(step):
                     continue
             log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "final_answer"})
