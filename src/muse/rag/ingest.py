@@ -196,6 +196,53 @@ def _embed_with_retry(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
+@dataclass
+class _PreparedIngest:
+    """已切片且已拿到向量的入库内容；先准备成功，才允许删除旧数据。"""
+
+    source: str
+    chunks: list[Chunk]
+    vectors: list[list[float]]
+
+
+def _prepare_text(text: str, source: str, section_regex: str = "") -> _PreparedIngest:
+    if not RAG_EMBEDDING_MODEL:
+        raise RuntimeError(
+            "未配置 embedding 模型：请在 config/muse.yaml 的 rag.embedding.model 填写（或设 RAG_EMBEDDING_MODEL）"
+        )
+    chunks = chunk_document(text, section_regex=section_regex)
+    vectors = _embed_with_retry([c.text for c in chunks]) if chunks else []
+    return _PreparedIngest(source=source, chunks=chunks, vectors=vectors)
+
+
+def _prepare_file(path: str | Path, source: str, section_regex: str = "") -> _PreparedIngest:
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"找不到语料文件：{p}")
+    if p.suffix.lower() != ".txt":
+        raise ValueError(f"目前只支持 .txt 语料：{p}")
+    text = p.read_text(encoding="utf-8", errors="replace")
+    return _prepare_text(text, source=source or p.name, section_regex=section_regex)
+
+
+def _write_prepared(name: str, prepared: _PreparedIngest) -> int:
+    if not prepared.chunks:
+        return 0
+    col = get_collection(name)
+    col.delete(where={"source": prepared.source})  # 同 source 重入幂等：先清旧片
+    col.upsert(
+        ids=[_chunk_id(prepared.source, c.chunk_index) for c in prepared.chunks],
+        documents=[c.text for c in prepared.chunks],
+        embeddings=prepared.vectors,
+        metadatas=[
+            {"source": prepared.source, "section": c.section, "chunk_index": c.chunk_index,
+             "char_start": c.char_start}
+            for c in prepared.chunks
+        ],
+    )
+    return len(prepared.chunks)
+
+
 def ingest_text(
     text: str,
     source: str,
@@ -205,31 +252,15 @@ def ingest_text(
 ) -> int:
     """把一段文本写入知识库，返回写入的 chunk 数。"""
     name = resolve_collection(collection)
-    if not RAG_EMBEDDING_MODEL:
-        raise RuntimeError(
-            "未配置 embedding 模型：请在 config/muse.yaml 的 rag.embedding.model 填写（或设 RAG_EMBEDDING_MODEL）"
-        )
-    chunks = chunk_document(text, section_regex=section_regex)
-    if not chunks:
+    prepared = _prepare_text(text, source=source, section_regex=section_regex)
+    if not prepared.chunks:
         return 0
     if replace:
         delete_collection(name)
         bm25.clear_cache()
-    col = get_collection(name)
-    col.delete(where={"source": source})  # 同 source 重入幂等：先清旧片
-    vectors = _embed_with_retry([c.text for c in chunks])
-    col.upsert(
-        ids=[_chunk_id(source, c.chunk_index) for c in chunks],
-        documents=[c.text for c in chunks],
-        embeddings=vectors,
-        metadatas=[
-            {"source": source, "section": c.section, "chunk_index": c.chunk_index,
-             "char_start": c.char_start}
-            for c in chunks
-        ],
-    )
+    written = _write_prepared(name, prepared)
     bm25.clear_cache()
-    return len(chunks)
+    return written
 
 
 def ingest_file(
@@ -239,19 +270,16 @@ def ingest_file(
     section_regex: str = "",
     replace: bool = False,
 ) -> int:
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(f"找不到语料文件：{p}")
-    if p.suffix.lower() != ".txt":
-        raise ValueError(f"目前只支持 .txt 语料：{p}")
-    text = p.read_text(encoding="utf-8", errors="replace")
-    return ingest_text(
-        text,
-        source=source or p.name,
-        collection=collection,
-        section_regex=section_regex,
-        replace=replace,
-    )
+    name = resolve_collection(collection)
+    prepared = _prepare_file(path, source=source, section_regex=section_regex)
+    if not prepared.chunks:
+        return 0
+    if replace:
+        delete_collection(name)
+        bm25.clear_cache()
+    written = _write_prepared(name, prepared)
+    bm25.clear_cache()
+    return written
 
 
 def collect_inputs(inputs: Iterable[str]) -> list[tuple[Path, str]]:
@@ -327,22 +355,25 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     total = 0
     single = len(inputs) == 1 and bool(args.source)
+    name = resolve_collection(args.collection)
+    prepared = [
+        _prepare_file(
+            path,
+            source=args.source if single else source,
+            section_regex=args.section_regex,
+        )
+        for path, source in inputs
+    ]
     if args.replace:
-        name = resolve_collection(args.collection)
         print(f"重建知识库 {name}：先删除旧内容")
         delete_collection(name)
         bm25.clear_cache()
-    for i, (path, source) in enumerate(inputs):
-        n = ingest_file(
-            path,
-            collection=args.collection,
-            source=args.source if single else source,
-            section_regex=args.section_regex,
-            replace=False,
-        )
+    for (_, source), item in zip(inputs, prepared):
+        n = _write_prepared(name, item)
         total += n
         print(f"已入库 {source}：{n} chunks")
-    print(f"完成：{len(inputs)} 个文件，共 {total} chunks → {resolve_collection(args.collection)}")
+    bm25.clear_cache()
+    print(f"完成：{len(inputs)} 个文件，共 {total} chunks → {name}")
     return 0
 
 

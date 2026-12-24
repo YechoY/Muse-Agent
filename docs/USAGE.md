@@ -41,7 +41,7 @@ uv run muse --list-sessions      # 列出已保存会话
 - 密钥只从环境变量读，不写进 YAML。
 - 四个顶层记忆变量仍可直接覆盖：`MEMORY_TOP_K`、`MEMORY_USE_VECTORS`、`MEMORY_CONTEXT_MAX_CHARS`、`MEMORY_PINNED_TOP_N`；嵌套的 `memory.recall.quota.*`、`memory.recall.disclosure.*`、`memory.conflict.*`、`memory.reflection.*`、`memory.procedures.*` 的常用开关/模型/阈值也各有 `MEMORY_*` 覆盖项；其余直接改 YAML。不要同时在代码和 YAML 各写一份默认值。
 
-## 2. 主动任务
+## 2. 主动任务与持续跟进（Open Loop）
 
 主动任务把长期目标、可执行任务、触发条件与审批记录放进 SQLite，由外部调度器（cron / systemd timer / 自定义循环）调用 `tick` 驱动。每个 `tick` 运行到期的任务，并将事件写入审计日志和 JSONL 通知。写文件、联网及未声明能力的插件默认进入待审批收件箱。
 
@@ -68,6 +68,28 @@ uv run python -m muse.proactive events <TASK_ID>
 触发器支持 `interval` 和 `once`（如 `{"type":"once","at":"2027-01-01T09:00:00+08:00"}`）；`condition` 使用已注册的命名谓词，可在 `muse.proactive.triggers` / `conditions` 注册新类型。`--approval-policy` 可切换策略，默认配置在 `proactive.*`：`allow: [cap:read, cap:memory_write]`，其余 `ask`。
 
 运行中崩溃的 `running` 任务会转为 `blocked`；查看审计后可执行 `task retry`。`uncertain` 审批需要人工确认。
+
+### Open Loop 持续跟进
+
+Open Loop 用于个人承诺和未完成事项：从对话原文提出候选承诺，用户确认后才进入 `active`，之后在合适的时间窗口通过提醒、询问或草稿推进。它不新增长记忆 `kind`，也不自动执行有副作用的工具。对话运行时后台每 `memory.open_loops.tick_interval_seconds` 秒调用一次 `tick`；不是独立调度器，`--no-memory-worker` 或 `memory.open_loops.enabled=false` 时不启动。
+
+```text
+用户：明天下午3点前我会把周报发给老板
+Muse：待确认承诺…… /loops confirm <candidate_id>
+用户：/loops confirm <candidate_id>
+Muse：已确认并持久化为 active open loop……
+
+/loops list                         # 查看 active loop、待确认候选、待审批动作
+/loops help                         # 全部子命令
+/loops reschedule <id> 明天下午4点  # 显式改期
+/loops history <id>                 # 看决策、动作、outcome 与 procedure 使用
+/loops approve <action_id>          # 只有策略要求审批的待发动作才需这一步
+/loops done <id>                    # 明确标记完成（动作已发出不等于完成）
+```
+
+- 对话中自然的明确反馈（如“完成了”“先不管”“改到明天下午3点”）会写回当前 scope 的 Open Loop；绑定持久化，重启后仍可接上最近已发出动作。若存在多个进行中事项或反馈含否定、条件、转述、疑问，Muse 会要求确认或用 `/loops done|ignore <loop_id>` 明确指定，不会静默改状态。
+- 权限边界不变：`reminder / question / draft` 是低风险动作，但仍受 `PermissionPolicy`、`memory.open_loops.allowed_action_kinds`、`allowed_sensitivities`、静默时段、最小间隔和每 loop / 日 / tick 上限约束。策略要求审批时，必须执行 `/loops approve <action_id>` 才发出；`/loops deny <action_id>` 不发送，发出动作也不等于用户已完成。自然语言“批准了”不能代替审批命令。
+- 配置集中在 `config/muse.yaml` 的 `memory.open_loops.*`：开关、可读敏感级、允许动作、时区、静默时段、提前量、无期限复查间隔、最小间隔、忽略退避、修订提案门槛、动作上限、对话内 tick 间隔，以及自然语言反馈可回溯最近已发出动作的小时数 `feedback_target_hours`（默认 168）。
 
 ## 3. RAG 语料与工具
 

@@ -15,12 +15,14 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, ValidationInfo, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(PROJECT_ROOT / ".env")
@@ -273,6 +275,75 @@ class MemoryProcedureConfig(_Section):
     min_search_score: float = Field(default=0.05, ge=0.0, le=1.0)
 
 
+class MemoryOpenLoopConfig(_Section):
+    """个人承诺 / 未完成事项（open loop）闭环参数。
+
+    这里是低风险主动行动的安全上限；已生效的 procedure 只能在其中调整
+    节奏与动作类型，不能放宽静默时段或频率上限。
+    """
+
+    enabled: bool = True
+    allowed_sensitivities: list[str] = Field(default_factory=lambda: ["normal"])
+    default_action_kind: str = "reminder"
+    allowed_action_kinds: list[str] = Field(default_factory=lambda: ["reminder", "question", "draft"])
+    timezone: str = "Asia/Shanghai"
+    quiet_start: str = "22:00"
+    quiet_end: str = "08:00"
+    lead_minutes: int = Field(default=15, ge=0)
+    no_due_check_minutes: int = Field(default=120, ge=1)
+    min_interval_minutes: int = Field(default=240, ge=0)
+    ignore_backoff_hours: int = Field(default=24, ge=1)
+    proposal_after_ignores: int = Field(default=2, ge=1)
+    proposal_after_corrections: int = Field(default=1, ge=1)
+    max_actions_per_loop: int = Field(default=3, ge=1)
+    max_actions_per_day: int = Field(default=8, ge=1)
+    max_actions_per_tick: int = Field(default=3, ge=1)
+    # 对话内的后台触发间隔；只调用已有 tick，不是独立调度器。
+    tick_interval_seconds: float = Field(default=30.0, ge=1.0)
+    feedback_target_hours: int = Field(default=168, ge=1)
+    # outbox 投递租约：通知可能慢，不能占着数据库写锁；崩溃后租约到期可重试。
+    outbox_lease_seconds: float = Field(default=60.0, ge=5.0)
+
+    @field_validator("allowed_action_kinds")
+    @classmethod
+    def _validate_allowed_action_kinds(cls, value: list[str], info: ValidationInfo) -> list[str]:
+        cleaned = list(dict.fromkeys(str(item).strip() for item in value if str(item).strip()))
+        if not cleaned:
+            raise ValueError("allowed_action_kinds must not be empty")
+        unknown = sorted(set(cleaned) - {"reminder", "question", "draft"})
+        if unknown:
+            raise ValueError("allowed_action_kinds only supports reminder, question and draft")
+        default_kind = info.data.get("default_action_kind")
+        if default_kind is not None and default_kind not in cleaned:
+            raise ValueError("default_action_kind must be included in allowed_action_kinds")
+        return cleaned
+
+    @field_validator("default_action_kind")
+    @classmethod
+    def _validate_action_kind(cls, value: str) -> str:
+        if value not in {"reminder", "question", "draft"}:
+            raise ValueError("default_action_kind must be reminder, question or draft")
+        return value
+
+    @field_validator("timezone")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(f"unknown timezone: {value}") from exc
+        return value
+
+    @field_validator("quiet_start", "quiet_end")
+    @classmethod
+    def _validate_clock(cls, value: str) -> str:
+        try:
+            datetime.strptime(value, "%H:%M")
+        except ValueError as exc:
+            raise ValueError("quiet hours must use HH:MM (24-hour clock)") from exc
+        return value
+
+
 class MemoryConfig(_Section):
     """长期记忆装配、抽取与异步处理的统一配置。"""
 
@@ -286,6 +357,7 @@ class MemoryConfig(_Section):
     conflict: MemoryConflictConfig = Field(default_factory=MemoryConflictConfig)
     reflection: MemoryReflectionConfig = Field(default_factory=MemoryReflectionConfig)
     procedures: MemoryProcedureConfig = Field(default_factory=MemoryProcedureConfig)
+    open_loops: MemoryOpenLoopConfig = Field(default_factory=MemoryOpenLoopConfig)
 
 
 class ProactiveConfig(_Section):

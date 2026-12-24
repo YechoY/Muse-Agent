@@ -59,7 +59,8 @@ from muse.app.cli import (
     MUTED_STYLE,
     format_answer_lines,
 )
-from muse.config import DATA_DIR, LLM_MODEL
+from muse.app.open_loop_runtime import OpenLoopRuntime, OpenLoopRuntimeResult
+from muse.config import CONFIG, DATA_DIR, LLM_MODEL
 from muse.core.loop import RunResult, run_agent
 from muse.core.session import (
     delete_session,
@@ -78,6 +79,7 @@ from muse.persona.muse import build_system_prompt
 COMMANDS: tuple[tuple[str, str], ...] = (
     ("/help", "显示命令帮助"),
     ("/status", "查看会话、token 和运行状态"),
+    ("/loops", "持续跟进：确认承诺、反馈、审批、回看决策依据"),
     ("/sessions", "列出历史会话"),
     ("/new", "新建会话"),
     ("/resume", "继续已有会话"),
@@ -93,12 +95,13 @@ COMMANDS: tuple[tuple[str, str], ...] = (
 COMMAND_DESCRIPTIONS = dict(COMMANDS)
 # 菜单选中这些命令时，Enter 只把命令填进输入框，参数由用户接着补。
 PARAMETERIZED_COMMANDS = frozenset(
-    {"/new", "/resume", "/rename", "/thinking", "/delete", "/export"}
+    {"/new", "/resume", "/rename", "/thinking", "/delete", "/export", "/loops"}
 )
 
 HELP_TEXT = """Muse 命令
   /help                 显示这份帮助
   /status               查看会话、token 和运行状态
+  /loops [子命令]       持续跟进：确认承诺、反馈、审批、回看决策依据
   /sessions             列出历史会话
   /new [会话id]         新建会话（不给 id 会自动生成）
   /resume <会话id>      继续已有会话
@@ -549,6 +552,7 @@ class MuseChat:
         console: Console | None = None,
         recorder: EpisodeRecorder | None = None,
         prompt_session: Any | None = None,
+        open_loops: OpenLoopRuntime | None = None,
     ) -> None:
         self.args = args
         self.show_thinking = not getattr(args, "hide_thinking", False)
@@ -578,6 +582,8 @@ class MuseChat:
         self._pending_delete: tuple[str, float] | None = None
         self._retry_pending: dict[str, Any] | None = None
         self._prefill: str | None = None
+        self._tick_task: asyncio.Task[None] | None = None
+        self._open_loop_error_reported = False
 
         self._style = build_prompt_style()
         self._history = InMemoryHistory()
@@ -590,6 +596,20 @@ class MuseChat:
             # 若在这里用 get_terminal_size 钉死宽度，旧内容不会再跟着变。
             console = Console(highlight=False, soft_wrap=True)
         self.console = console
+        # 显式传入主要用于运行层测试；默认仅在真实对话运行（非 --no-memory-worker）
+        # 且配置开启时创建。没有 store 的测试替身不会意外触达磁盘。
+        self.open_loops: OpenLoopRuntime | None = None
+        if open_loops is not None:
+            self.open_loops = open_loops
+        elif not getattr(args, "no_memory_worker", False) and CONFIG.memory.open_loops.enabled:
+            store = getattr(self.recorder, "store", None)
+            if store is not None:
+                try:
+                    self.open_loops = OpenLoopRuntime(
+                        store, scope=getattr(self.recorder, "scope", "default")
+                    )
+                except Exception:
+                    self.open_loops = None
         self._load_session_state()
 
     # ---- 会话与历史 ----
@@ -1249,6 +1269,12 @@ class MuseChat:
             self._print_view(self._help_view())
         elif command == "/status":
             self._print_view(self._status_view())
+        elif command == "/loops":
+            if self.open_loops is None:
+                self._note("持续跟进未启用（需要运行记忆 worker 且配置 memory.open_loops.enabled=true）。")
+            else:
+                result = self.open_loops.handle_command(arg)
+                self._emit_open_loop_result(result)
         elif command == "/sessions":
             self._print_view(self._sessions_view())
         elif command == "/thinking":
@@ -1288,6 +1314,12 @@ class MuseChat:
                 "关闭"
                 if getattr(self.args, "no_memory_worker", False)
                 else "开启（启动/退出/切换会话时追赶）"
+            ),
+            "持续跟进："
+            + (
+                f"开启（每 {CONFIG.memory.open_loops.tick_interval_seconds:g} 秒 tick；/loops 查看）"
+                if self.open_loops is not None
+                else "关闭"
             ),
         ]
         return "\n".join(lines)
@@ -1605,16 +1637,54 @@ class MuseChat:
 
     # ---- 一轮对话 ----
 
+    def _emit_open_loop_result(self, result: OpenLoopRuntimeResult) -> None:
+        if result.lines:
+            self._note(result.text)
+
+    async def _run_open_loop_tick(self) -> None:
+        """在后台线程推进同步 service，再把可见动作/审批提示交回前台输出。"""
+        runtime = self.open_loops
+        if runtime is None:
+            return
+        try:
+            result = await asyncio.to_thread(runtime.tick)
+        except Exception as exc:  # noqa: BLE001 - 持续在线不能因一次 tick 失败断开
+            if not self._open_loop_error_reported:
+                self._open_loop_error_reported = True
+                self._note(f"持续跟进 tick 失败：{type(exc).__name__}: {exc}")
+            return
+        self._open_loop_error_reported = False
+        self._emit_open_loop_result(result)
+
+    async def _open_loop_interval_loop(self) -> None:
+        try:
+            while not self._exiting:
+                interval = max(1.0, float(CONFIG.memory.open_loops.tick_interval_seconds))
+                await asyncio.sleep(interval)
+                if self._exiting:
+                    break
+                # 模型正在回答或任务尚在收尾时不抢输出；下一轮 tick 再判断。
+                if self.busy or self._turn_task is not None:
+                    continue
+                await self._run_open_loop_tick()
+        except asyncio.CancelledError:
+            pass
+
     def _start_turn(self, user: str) -> None:
         if self.busy or not user.strip():
             return
         try:
             if self.episode_id is None:
                 self.episode_id = self.recorder.ensure_open_episode(self.session_id).id
-            self.recorder.append_message(self.episode_id, "user", user)
+            user_message = self.recorder.append_message(self.episode_id, "user", user)
         except Exception as exc:
             self._note(f"无法记录这一轮对话：{type(exc).__name__}: {exc}")
             return
+        if self.open_loops is not None and user_message is not None:
+            try:
+                self._emit_open_loop_result(self.open_loops.observe_user_message(user_message))
+            except Exception as exc:  # noqa: BLE001 - 跟进失败不阻断正常对话
+                self._note(f"持续跟进暂不可用：{type(exc).__name__}: {exc}")
         self._last_turn = {
             "messages": list(self.messages),
             "summary": self.summary,
@@ -1734,6 +1804,9 @@ class MuseChat:
             for extra in pending[1:]:
                 self.inbox.put(extra)
             self._start_turn(pending[0])
+        else:
+            # 回答完成的空档立即推进一次；周期 ticker 负责之后的持续在线。
+            await self._run_open_loop_tick()
 
     def _run_agent_worker(
         self,
@@ -1788,6 +1861,14 @@ class MuseChat:
             return
         self._cleaned = True
         self._exiting = True
+        ticker = self._tick_task
+        self._tick_task = None
+        if ticker is not None and not ticker.done():
+            ticker.cancel()
+            try:
+                await asyncio.gather(ticker, return_exceptions=True)
+            except BaseException:
+                pass
         task = self._turn_task
         if task is not None and not task.done():
             if self._cancel_event is not None:
@@ -1813,6 +1894,9 @@ class MuseChat:
         assert session is not None
         self._set_terminal_cursor_color()
         try:
+            if self.open_loops is not None:
+                await self._run_open_loop_tick()
+                self._tick_task = asyncio.create_task(self._open_loop_interval_loop())
             while not self._exiting:
                 prefill = self._prefill or ""
                 self._prefill = None

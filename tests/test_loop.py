@@ -1,8 +1,12 @@
 """循环行为约束：每一步模型说什么都由假模型固定"""
 
+from types import SimpleNamespace
+import time as real_time
+
 from conftest import make_response, make_tool_call
 
 from muse.config import MAX_STEPS
+import muse.core.loop as loop_mod
 from muse.core.loop import run_agent
 
 
@@ -119,3 +123,38 @@ def test_non_object_json_rejected(fake_llm):
 
     content = _tool_msg_of_second_call(fake)
     assert "参数错误" in content
+
+
+def test_timeout_mid_batch_closes_every_tool_call(fake_llm, monkeypatch):
+    """一批工具还没执行完就超时，也不能留下没有结果的 tool_calls。"""
+    fake_llm([
+        make_response(tool_calls=[
+            make_tool_call("get_time", call_id="call_a"),
+            make_tool_call("get_time", call_id="call_b"),
+        ]),
+    ])
+    now = {"value": 0.0}
+
+    def on_tool(event):
+        if event["event"] == "tool_start":
+            now["value"] = 2.0
+
+    monkeypatch.setattr(loop_mod, "MAX_RUN_SECONDS", 1)
+    monkeypatch.setattr(
+        loop_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: now["value"],
+            perf_counter=real_time.perf_counter,
+        ),
+    )
+    messages = _messages()
+
+    result = run_agent(messages, on_tool=on_tool)
+
+    assert result.reason == "timeout"
+    assistant = next(m for m in messages if m["role"] == "assistant")
+    tool_messages = [m for m in messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_messages] == ["call_a", "call_b"]
+    assert [tc["id"] for tc in assistant["tool_calls"]] == ["call_a", "call_b"]
+    assert "取消" in tool_messages[-1]["content"]

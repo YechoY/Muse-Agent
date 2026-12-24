@@ -187,4 +187,162 @@ CREATE INDEX IF NOT EXISTS idx_candidates_job
     ON memory_candidates(job_id, candidate_index);
 CREATE INDEX IF NOT EXISTS idx_candidates_scope_status
     ON memory_candidates(scope, status, updated_at);
+
+-- 未完成事项（open loop）：用户确认前只是候选；确认后与 Episode 原话、判断、
+-- 低风险动作、用户反馈和程序记忆使用结果相连。这里不引入新的 memory kind。
+CREATE TABLE IF NOT EXISTS open_loop_candidates (
+    id          TEXT PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    episode_id  TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+    message_id  TEXT NOT NULL REFERENCES episode_messages(message_id) ON DELETE CASCADE,
+    quote       TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    due_at      TEXT,
+    due_basis   TEXT NOT NULL DEFAULT '',
+    basis       TEXT NOT NULL DEFAULT 'user_statement',
+    confidence  REAL NOT NULL DEFAULT 0.8,
+    status      TEXT NOT NULL DEFAULT 'candidate',
+    loop_id     TEXT,
+    reason      TEXT,
+    sensitivity TEXT NOT NULL DEFAULT 'normal',
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL,
+    meta        TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(message_id, quote)
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_candidates_scope_status
+    ON open_loop_candidates(scope, status, created_at);
+
+CREATE TABLE IF NOT EXISTS open_loops (
+    id                    TEXT PRIMARY KEY,
+    scope                 TEXT NOT NULL,
+    candidate_id          TEXT NOT NULL UNIQUE REFERENCES open_loop_candidates(id),
+    episode_id            TEXT NOT NULL REFERENCES episodes(id),
+    message_id            TEXT NOT NULL REFERENCES episode_messages(message_id),
+    quote                 TEXT NOT NULL,
+    title                 TEXT NOT NULL,
+    due_at                TEXT,
+    due_basis             TEXT NOT NULL DEFAULT '',
+    action_kind           TEXT NOT NULL DEFAULT 'reminder',
+    status                TEXT NOT NULL DEFAULT 'active',
+    status_reason         TEXT,
+    ignore_count          INTEGER NOT NULL DEFAULT 0,
+    correction_count      INTEGER NOT NULL DEFAULT 0,
+    reminder_count        INTEGER NOT NULL DEFAULT 0,
+    snooze_until          TEXT,
+    last_action_at        TEXT,
+    last_decision_at      TEXT,
+    pending_procedure_id  TEXT REFERENCES procedures(id),
+    completed_at          TEXT,
+    created_at            TEXT NOT NULL,
+    updated_at            TEXT NOT NULL,
+    meta                  TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loops_scope_status
+    ON open_loops(scope, status, due_at);
+
+CREATE TABLE IF NOT EXISTS open_loop_decisions (
+    id            TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    loop_id       TEXT NOT NULL REFERENCES open_loops(id),
+    decided_at    TEXT NOT NULL,
+    decision      TEXT NOT NULL,
+    reason        TEXT NOT NULL,
+    detail        TEXT NOT NULL DEFAULT '',
+    next_check_at TEXT,
+    action_id     TEXT,
+    procedure_id  TEXT REFERENCES procedures(id),
+    meta          TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_decisions_loop
+    ON open_loop_decisions(loop_id, decided_at);
+
+CREATE TABLE IF NOT EXISTS open_loop_actions (
+    id           TEXT PRIMARY KEY,
+    scope        TEXT NOT NULL,
+    loop_id      TEXT NOT NULL REFERENCES open_loops(id),
+    decision_id  TEXT NOT NULL UNIQUE REFERENCES open_loop_decisions(id),
+    procedure_id TEXT REFERENCES procedures(id),
+    kind         TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    status       TEXT NOT NULL,
+    dedupe_key   TEXT NOT NULL,
+    note         TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    delivered_at TEXT,
+    decided_at   TEXT,
+    meta         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_actions_loop
+    ON open_loop_actions(loop_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_open_loop_actions_scope_status
+    ON open_loop_actions(scope, status, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_open_loop_actions_dedupe
+    ON open_loop_actions(scope, dedupe_key);
+
+CREATE TABLE IF NOT EXISTS open_loop_outcomes (
+    id            TEXT PRIMARY KEY,
+    scope         TEXT NOT NULL,
+    loop_id       TEXT NOT NULL REFERENCES open_loops(id),
+    action_id     TEXT REFERENCES open_loop_actions(id),
+    message_id    TEXT REFERENCES episode_messages(message_id),
+    kind          TEXT NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    due_before    TEXT,
+    due_after     TEXT,
+    status_after  TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    meta          TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_outcomes_loop
+    ON open_loop_outcomes(loop_id, created_at);
+
+CREATE TABLE IF NOT EXISTS open_loop_feedback_bindings (
+    scope      TEXT PRIMARY KEY,
+    loop_id    TEXT NOT NULL REFERENCES open_loops(id),
+    action_id  TEXT REFERENCES open_loop_actions(id),
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_feedback_bindings_loop
+    ON open_loop_feedback_bindings(loop_id);
+
+CREATE TABLE IF NOT EXISTS open_loop_procedure_uses (
+    id           TEXT PRIMARY KEY,
+    scope        TEXT NOT NULL,
+    loop_id      TEXT NOT NULL REFERENCES open_loops(id),
+    action_id    TEXT NOT NULL UNIQUE REFERENCES open_loop_actions(id),
+    procedure_id TEXT NOT NULL REFERENCES procedures(id),
+    outcome_id   TEXT REFERENCES open_loop_outcomes(id),
+    reused       INTEGER NOT NULL DEFAULT 1,
+    result       TEXT NOT NULL DEFAULT 'pending',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    meta         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_procedure_uses_proc
+    ON open_loop_procedure_uses(procedure_id, created_at);
+
+-- 事务内的主动动作只写 outbox；提交后才允许通知等副作用。每个动作最多一条，
+-- 用 action_id 幂等投递。lease/claim_token 防止多个运行实例同时投递同一动作。
+CREATE TABLE IF NOT EXISTS open_loop_outbox (
+    id           TEXT PRIMARY KEY,
+    scope        TEXT NOT NULL,
+    action_id    TEXT NOT NULL UNIQUE REFERENCES open_loop_actions(id),
+    status       TEXT NOT NULL DEFAULT 'pending',
+    delivery_day TEXT NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    lease_until  TEXT,
+    claim_token  TEXT,
+    last_error   TEXT,
+    available_at TEXT,
+    delivered_at TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL,
+    meta         TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_open_loop_outbox_scope_status
+    ON open_loop_outbox(scope, status, available_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_open_loop_outbox_delivery_day
+    ON open_loop_outbox(scope, delivery_day, status);
 """

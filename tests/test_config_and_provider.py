@@ -68,6 +68,24 @@ def test_yaml_validation_reports_missing_field(workdir: Path):
         load_config(p)
 
 
+def test_llm_client_uses_configured_timeout(workdir: Path):
+    import importlib
+
+    import muse.config as c
+    import muse.llm as llm
+
+    p = workdir / "muse.yaml"
+    p.write_text(YAML_TEXT, encoding="utf-8")
+    c.reload_config(p)
+    try:
+        llm = importlib.reload(llm)
+        assert c.LLM_TIMEOUT == 3.0
+        assert llm.client.timeout == c.LLM_TIMEOUT
+    finally:
+        c.reload_config(c.DEFAULT_CONFIG_FILE)
+        importlib.reload(llm)
+
+
 def test_env_override_applies_to_yaml(monkeypatch: pytest.MonkeyPatch):
     # 用真实配置加载后，环境变量应覆盖 YAML 值
     import muse.config as c

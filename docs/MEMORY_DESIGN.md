@@ -15,6 +15,9 @@ Muse 的长期记忆是一个基于 SQLite 的本地记忆层：Episodes 保存�
 | `memory_candidates` | worker 抽取/审校候选的逐条审计结果 |
 | `memory_jobs` | 持久化作业队列（租约、重试、退避、认领） |
 | `procedures` | 版本化 SOP：`draft` → `active` → `retired`，带证据、版本、outcome 记录 |
+| `open_loops` / `open_loop_candidates` | 个人承诺与未完成事项：待确认候选、`active` 事项、期限与状态 |
+| `open_loop_actions` / `open_loop_decisions` / `open_loop_outcomes` | Open Loop 的待发/已发/已拒绝动作、每次 tick 决策、反馈结果 |
+| `open_loop_feedback_bindings` / `open_loop_procedure_uses` | 自然语言反馈的 scope 级目标绑定、procedure 使用结果 |
 
 `memory_items` 的核心字段：`id`、`scope`、`kind`、`content`、`subject_key`、`importance`、`confidence`、`status`、`valid_from/valid_to`、`expires_at`、`sensitivity`、`access_count`、`last_used_at`、`source`、`meta`、`created_at/updated_at`。`kind` 为 `identity / preference / fact / insight / appraisal`。
 
@@ -58,7 +61,17 @@ Muse 的长期记忆是一个基于 SQLite 的本地记忆层：Episodes 保存�
 - **关系/自我投影**：`memory_relationship(entity_key)` / `memory_self_model()` 从 `memory_items`、`about` 链接、证据和 Episode 实时投影：带证据的 facts、单独列出的 appraisals（author/时间）、shared episodes、旧值历史。只有显式 `entity_key` 才聚合，不写第二套事实表。`SELF_ENTITY_KEY="self:muse"`。默认只返回 `normal`。
 - **程序记忆**：`ProcedureService` 把流程保存为版本化 `draft`，必须带可核对的 user 原文证据。`memory_procedure_propose` 只能起草；人工 `muse-memory procedure approve <id>` 才变为 `active`。支持 `revise`、`retire`、`record_outcome`。`memory_search(kind="procedure")` / `memory_get(proc_...)` 读取生效流程。流程只作为建议，不自动执行，也不授予权限。
 
-## 5. 模型工具（11 个）
+## 5. Open Loop 持续跟进
+
+Open Loop 是个人承诺 / 未完成事项的最小持续在线闭环，不新增长记忆 `kind`。`OpenLoopService` 负责从 Episode 原文抽取候选并持久化 loop、动作、决策（wait/record/act）、outcome 与 procedure 使用；`OpenLoopRuntime` 负责对话内 tick、用户确认/审批与 CLI 展示，通知统一经 service 的 notifier。
+
+- **生命周期**：`candidate` 候选经 `/loops confirm <candidate_id>` 才成为 `active`；之后经完成、忽略、放弃或取消进入终态。首版主动动作只允许 `reminder / question / draft` 等低风险动作，`allowed_action_kinds`、`allowed_sensitivities`、静默时段与频率上限共同约束，不能放宽权限。
+- **节奏**：有期限时按 `lead_minutes` 提前进入窗口，无期限时等 `no_due_check_minutes`；同一 loop 两次动作至少间隔 `min_interval_minutes`，忽略后进入退避；还受每 loop、每日、每 tick 的动作上限。达到上限或处于等待状态仍写决策依据，但连续相同的 wait/record 会合并，避免 tick 把同一行重复追加。动作发出不等于事项完成。
+- **反馈**：显式反馈为 `completed / corrected / rescheduled / ignored / dropped / cancelled`。自然语言仅接受短小、明确的断言；否定、条件、转述、疑问或带不确定措辞的文本不自动写回，含相关线索但不确定时只回问。反馈目标按 scope 存入 `open_loop_feedback_bindings`；重启后先读绑定，再从本 scope 最近 delivered 动作（`feedback_target_hours` 内）或唯一 active loop 恢复，多个 active 且无法唯一确定时要求用 `/loops done|ignore <loop_id>` 指定。pending / failed 动作不算已发出。`/loops done` 始终是兜底。
+- **审批**：低风险动作也先过 `PermissionPolicy`；策略为 `ask` 时只产生 `pending_approval`，必须显式 `/loops approve <action_id>` 才发送，`/loops deny` 不发送。自然语言“批准了”不能代替审批命令；用户反馈已完成时可关单并将待审批动作作废，而不是当作已发出。
+- **配置**：`memory.open_loops.*` 控制开关、时区、静默时段、提前量、复查与最小间隔、忽略退避、修订提案门槛、动作上限、对话内 tick 间隔（`tick_interval_seconds`，不是独立调度器）和 `feedback_target_hours`。CLI 命令摘要与示例见 [USAGE.md](USAGE.md)。
+
+## 6. 模型工具（11 个）
 
 `memory_search` · `memory_get` · `memory_remember` · `memory_correct` · `memory_forget` · `memory_reflect` · `memory_consolidate` · `memory_followup` · `memory_relationship` · `memory_self_model` · `memory_procedure_propose`
 
@@ -70,7 +83,7 @@ Muse 的长期记忆是一个基于 SQLite 的本地记忆层：Episodes 保存�
 
 工具规则在 `prompts/SYSTEM_PROMPT.md`。旧 v3 工具名不在模型面。
 
-## 6. 配置
+## 7. 配置
 
 集中在 `config/muse.yaml` 与 `src/muse/config.py`，常见字段有环境变量覆盖：
 
@@ -85,20 +98,21 @@ Muse 的长期记忆是一个基于 SQLite 的本地记忆层：Episodes 保存�
 | `memory.conflict.*` | 语义冲突审校开关/模型/阈值/预算 |
 | `memory.reflection.*` | 跨 Episode 反思开关/阈值/频率 |
 | `memory.procedures.*`、`memory.recall.procedure_top_k` | 程序记忆开关、证据/长度门槛、召回条数 |
+| `memory.open_loops.*` | Open Loop 开关、可读敏感级、允许动作、时区、静默时段、节奏/上限、对话内 tick 与反馈回溯窗口 |
 
-## 7. 快照与导出
+## 8. 快照与导出
 
 `muse.memory.portable` 提供 Markdown/JSONL 导出与 JSON 快照。快照包含 items/history；恢复在一个事务里替换目标 scope、重建 FTS，并依赖查询重建向量。scope 级快照只影响该 scope。恢复是回滚，不合并。
 
-## 8. 验证
+## 9. 验证
 
-- 确定性回归：`tests/test_memory*.py` 覆盖写入、证据、冲突/纠正、TTL 与失效传播、worker、召回/预算、披露、隐私、关系投影、语义审校、程序记忆、快照与工具契约。
+- 确定性回归：`tests/test_memory*.py` 覆盖写入、证据、冲突/纠正、TTL 与失效传播、worker、召回/预算、披露、隐私、关系投影、语义审校、程序记忆、Open Loop（误判反馈、重复 tick 去重、提前完成、重启后反馈、自然语言反馈目标与审批边界）、快照与工具契约。
 - 47 条构造集：Recall@8 100%、MRR 0.9206。
 - 真实 LLM 抽取（28 个场景，deepseek-flash）：必需记忆 26/26、精确 case 28/28、陷阱泄漏 0、证据可核对率 100%。
 - 真实 LLM 语义审校（18+8 个场景）：冲突 Recall 17/17、精确 18/18；反思正例 5/5、负例误报 0/3。
-- 全量回归：**368 passed**（2026-12-23，本机）。详细口径与评测命令见 [eval.md](eval.md)。
+- 全量回归：**478 passed**（2026-12-24，本机）。详细口径与评测命令见 [eval.md](eval.md)。
 
-## 9. 后续方向
+## 10. 后续方向
 
 - 自动从 Episode 提炼 SOP 候选，并把程序使用结果接入成功率评测。
 - 真实 LLM 抽取 `entity_key`、关系/自我投影的独立质量评测。

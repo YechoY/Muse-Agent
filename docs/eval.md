@@ -1,6 +1,6 @@
 # 评测
 
-这里记录 README 中各项数字的来源、判定方式与复现命令。所有数据集由项目自建；结果只对应当前数据、模型和版本。最近全量测试：2026-12-23，**368 passed**。
+这里记录 README 中各项数字的来源、判定方式与复现命令。所有数据集由项目自建；结果只对应当前数据、模型和版本。最近全量测试：2026-12-24，**478 passed**。
 
 环境：Windows 11 · Python 3.13 · 单机；BM25 与 SQLite 在本地，embedding / rerank 走云端 API。原始报告在 `reports/`，评测数据在 `data/`，两个目录均不入库。
 
@@ -108,7 +108,15 @@ RAGAS 0.4.4，裁判 `qwen4-max`：
 - 用量：冲突 8,167 tokens / 15.8 秒；反思 4,336 tokens / 6.1 秒
 - 报告：`reports/memory_semantic_2026-12-23_1304.json`
 
-相关确定性回归：`tests/test_memory*.py` 覆盖 Episode、证据、冲突到 TTL 传播、worker、召回预算、关系投影、语义审校、程序记忆与工具契约。全量 **368 passed**。
+相关确定性回归：`tests/test_memory*.py` 覆盖 Episode、证据、冲突到 TTL 传播、worker、召回预算、关系投影、语义审校、程序记忆与工具契约。全量 **478 passed**。
+
+### Open Loop 持续跟进（确定性回归）
+
+`tests/test_memory_open_loops.py`（76 条）及 `tests/test_cli_chat.py` 的运行层/斜杠菜单集成覆盖：从原文提出候选、确认后才 active、期限与静默时段、动作/每日/tick 上限、重复 wait/record 合并、误判反馈（否定/条件/转述/疑问不写回，不确定时回问）、提前完成、重启后的持久绑定与最近 delivered 回退、多 active 歧义需显式目标，以及 ask 策略下自然语言不能代替 `/loops approve`。复现：
+
+```powershell
+$env:PYTHONPATH='src'; .venv\Scripts\python.exe -m pytest -q -p no:cacheprovider tests/test_memory_open_loops.py tests/test_cli_chat.py
+```
 
 ## 行为合约
 

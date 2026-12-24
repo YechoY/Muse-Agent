@@ -236,3 +236,93 @@ def test_run_chat_wires_banner_catchup_and_async_loop(monkeypatch):
         ("run_async",),
         ("leave",),
     ]
+
+
+def test_plain_interrupt_preserves_previous_summary(monkeypatch, session_dir):
+    save_session(
+        [{"role": "user", "content": "之前的问题"}],
+        "之前的有效摘要",
+        session_id="interrupt-summary",
+    )
+    seen_summaries: list[str] = []
+
+    class FakeInbox:
+        def __init__(self, *args, **kwargs):
+            self.items = ["再说一次"]
+
+        def take_nowait(self):
+            return ""
+
+        def get(self):
+            return self.items.pop(0) if self.items else None
+
+        def drain(self):
+            return []
+
+        def close(self):
+            pass
+
+    class FakeRecorder:
+        def __init__(self, *args, **kwargs):
+            self.store = None
+
+        def get_open_episode(self, session_id):
+            return None
+
+        def ensure_open_episode(self, session_id):
+            return SimpleNamespace(id="ep-test")
+
+        def append_message(self, episode_id, role, content):
+            pass
+
+        def record_messages(self, episode_id, messages):
+            pass
+
+        def seal_episode(self, episode_id):
+            pass
+
+    class FakeRenderer:
+        printed = False
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def close(self):
+            pass
+
+        def say(self, text):
+            pass
+
+        def token(self, text):
+            pass
+
+        def reasoning(self, text):
+            pass
+
+        def tool(self, event):
+            pass
+
+        def steer(self, text):
+            pass
+
+    def interrupted_agent(messages, summary="", **kwargs):
+        seen_summaries.append(summary)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "SteeringInbox", FakeInbox)
+    monkeypatch.setattr(cli, "_start_stdin_reader", lambda inbox: None)
+    monkeypatch.setattr(cli, "EpisodeRecorder", FakeRecorder)
+    monkeypatch.setattr(cli, "ConsoleRenderer", FakeRenderer)
+    monkeypatch.setattr(cli, "build_system_prompt", lambda query: "测试 system")
+    monkeypatch.setattr(cli, "run_agent", interrupted_agent)
+    args = SimpleNamespace(
+        new=None,
+        hide_thinking=True,
+        no_smooth=True,
+        no_memory_worker=True,
+    )
+
+    cli._run_plain(args, "interrupt-summary")
+
+    assert seen_summaries == ["之前的有效摘要"]
+    assert load_session("interrupt-summary")["summary"] == "之前的有效摘要"

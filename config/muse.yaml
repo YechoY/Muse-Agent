@@ -167,6 +167,26 @@ memory:
     max_body_chars: 16000
     max_card_chars: 180               # memory_search 紧凑卡中的内容摘要上限
     min_search_score: 0.05            # 低于此相关度不返回程序记忆
+  open_loops:
+    enabled: true                     # 个人承诺 / 未完成事项闭环（不新增长记忆 kind）
+    allowed_sensitivities: [normal]   # 只有这些敏感级允许被抽取、主动提醒或送进通知
+    allowed_action_kinds: [reminder, question, draft]  # 首版只允许低风险主动动作
+    timezone: Asia/Shanghai           # 解析“明天下午 3 点”和判断静默时段的本地时区
+    quiet_start: "22:00"              # 静默时段（左闭；跨午夜）
+    quiet_end: "08:00"
+    default_action_kind: reminder     # reminder | question | draft（首版只做低风险动作）
+    lead_minutes: 15                  # 有期限时提前多少分钟进入行动窗口
+    no_due_check_minutes: 120         # 没有期限时，确认后等多久再询问进展
+    min_interval_minutes: 240         # 同一 loop 两次尝试动作的最小间隔
+    ignore_backoff_hours: 24          # 用户忽略后延后多久再考虑询问；连续忽略累计到提案门槛
+    proposal_after_ignores: 2         # 连续忽略几次后只提出 procedure 修订草案
+    proposal_after_corrections: 1     # 改期/纠正后提出 procedure 修订草案的门槛
+    max_actions_per_loop: 3           # 单个 loop 最多生成几次动作（不含 wait/record）
+    max_actions_per_day: 8            # 全局每日主动动作硬上限（按实际送达的本地日期；审批时原子预留）
+    max_actions_per_tick: 3           # 单次 tick 的主动动作硬上限
+    tick_interval_seconds: 30         # 对话运行期间的 tick 间隔（秒）
+    feedback_target_hours: 168        # 自然语言反馈可关联到最近已发出动作的小时数
+    outbox_lease_seconds: 60          # 通知 outbox 的投递租约（秒）；到期后可安全重试
 
 proactive:
   enabled: true

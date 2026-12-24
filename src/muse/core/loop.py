@@ -456,6 +456,14 @@ def _run_agent(
         for tc_index, tc in enumerate(msg.tool_calls):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                # assistant 消息已经带上了整批 tool_calls；超时退出前必须给
+                # 当前和剩余的每个调用补 tool 结果，否则会话无法继续请求。
+                for rest in msg.tool_calls[tc_index:]:
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": rest.id,
+                        "content": "（任务超过运行时间上限，这个工具调用已取消，未执行）",
+                    })
                 log_event({"event": "run_end", "run_id": run_id, "steps": step, "reason": "timeout"})
                 return RunResult(
                     reply=f"这次任务超过 {MAX_RUN_SECONDS} 秒了，先停一下。",

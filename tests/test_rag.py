@@ -2,6 +2,7 @@
 
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
@@ -61,6 +62,72 @@ def test_split_chapters():
     chapters = ingest.split_chapters(text)
     assert [c[0] for c in chapters] == ["第一回 甲", "第二回 乙"]
     assert chapters[0][1].endswith("正文一\n")
+
+
+def test_ingest_text_embeds_before_touching_collection(monkeypatch):
+    """embedding 失败时不能先删旧数据；这条命令曾经把整库删空再报错。"""
+    calls = []
+    monkeypatch.setattr(ingest, "RAG_EMBEDDING_MODEL", "fake-embed")
+    monkeypatch.setattr(ingest, "resolve_collection", lambda name: "docs")
+    monkeypatch.setattr(ingest, "delete_collection", lambda name: calls.append(("delete", name)))
+    monkeypatch.setattr(ingest, "get_collection", lambda name: calls.append(("get", name)))
+
+    def fail_embed(texts):
+        calls.append(("embed", list(texts)))
+        raise RuntimeError("embedding unavailable")
+
+    monkeypatch.setattr(ingest, "embed_texts", fail_embed)
+    with pytest.raises(RuntimeError, match="embedding unavailable"):
+        ingest.ingest_text("旧承诺不能丢", source="承诺.txt", replace=True)
+    assert [call[0] for call in calls] == ["embed"]
+
+
+def test_cli_replace_prepares_all_files_before_deleting(monkeypatch):
+    """--replace 遇到第二个文件 embedding 失败，也不能先清空已有知识库。"""
+    calls = []
+    inputs = [(Path("a.txt"), "a.txt"), (Path("b.txt"), "b.txt")]
+    monkeypatch.setattr(ingest, "collect_inputs", lambda raw: inputs)
+    monkeypatch.setattr(ingest, "resolve_collection", lambda name: "docs")
+    monkeypatch.setattr(ingest, "delete_collection", lambda name: calls.append(("delete", name)))
+    monkeypatch.setattr(ingest, "bm25", types.SimpleNamespace(clear_cache=lambda: None))
+
+    def prepare(path, source, section_regex=""):
+        calls.append(("prepare", source))
+        if source == "b.txt":
+            raise RuntimeError("embedding unavailable")
+        return ingest._PreparedIngest(source=source, chunks=[], vectors=[])
+
+    monkeypatch.setattr(ingest, "_prepare_file", prepare)
+    with pytest.raises(RuntimeError, match="embedding unavailable"):
+        ingest.main(["--file", "unused", "--replace"])
+    assert calls == [("prepare", "a.txt"), ("prepare", "b.txt")]
+
+
+def test_cli_replace_deletes_once_then_writes_prepared(monkeypatch):
+    calls = []
+    inputs = [(Path("a.txt"), "a.txt"), (Path("b.txt"), "b.txt")]
+    monkeypatch.setattr(ingest, "collect_inputs", lambda raw: inputs)
+    monkeypatch.setattr(ingest, "resolve_collection", lambda name: "docs")
+    monkeypatch.setattr(ingest, "bm25", types.SimpleNamespace(clear_cache=lambda: None))
+    monkeypatch.setattr(
+        ingest,
+        "_prepare_file",
+        lambda path, source, section_regex="": calls.append(("prepare", source)) or source,
+    )
+    monkeypatch.setattr(ingest, "delete_collection", lambda name: calls.append(("delete", name)))
+    monkeypatch.setattr(
+        ingest,
+        "_write_prepared",
+        lambda name, prepared: calls.append(("write", prepared, name)) or 1,
+    )
+    assert ingest.main(["--file", "a.txt", "--file", "b.txt", "--replace"]) == 0
+    assert calls == [
+        ("prepare", "a.txt"),
+        ("prepare", "b.txt"),
+        ("delete", "docs"),
+        ("write", "a.txt", "docs"),
+        ("write", "b.txt", "docs"),
+    ]
 
 
 # ---------------- 检索编排与降级 ----------------

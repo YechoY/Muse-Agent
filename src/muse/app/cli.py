@@ -649,7 +649,7 @@ def _run_plain(args: argparse.Namespace, session_id: str) -> None:
             except KeyboardInterrupt:
                 renderer.close()
                 renderer.say("已中断当前运行，保留了已进行的对话。")
-                summary = ""
+                # 本轮被中断时没有新结果，保留上一份已成功生成的摘要。
                 if messages[run_start:]:
                     recorder.record_messages(episode_id, messages[run_start:])
                 save_session(messages, summary, session_id=session_id)

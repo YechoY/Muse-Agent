@@ -29,7 +29,9 @@ from conftest import make_response
 
 import muse.app.chat as chat
 import muse.core.session as session_mod
+from muse.app.open_loop_runtime import OpenLoopRuntime, OpenLoopRuntimeResult
 from muse.app.chat import MuseChat, SlashCompleter, _parse_command, _render_transcript
+from muse.config import CONFIG
 from muse.core.loop import RunResult, run_agent
 from muse.core.session import (
     delete_session,
@@ -41,6 +43,8 @@ from muse.core.session import (
     save_session,
     session_exists,
 )
+from muse.memory.episodes import EpisodeRecorder
+from muse.memory.store import SqliteMemoryStore
 
 
 @pytest.fixture
@@ -237,6 +241,9 @@ def test_slash_completer_lists_commands_with_descriptions():
         desc for _, desc in chat.COMMANDS
     ]
     assert all(c.start_position == -1 for c in everything)
+    assert "/loops" in [cmd for cmd, _ in chat.COMMANDS]
+    assert "/loops" in chat.PARAMETERIZED_COMMANDS
+    assert [c.text for c in completions("/lo")] == ["/loops "]
 
     only_re = completions("/re")
     assert {c.text for c in only_re} == {"/rename ", "/resume ", "/retry "}
@@ -809,6 +816,7 @@ def test_chat_command_errors_and_empty_states(chat_env):
         assert "Muse 命令" in help_text and "快捷键" not in help_text
         assert "/export [路径]" in help_text
         assert "/thinking [on|off]" in help_text
+        assert "/loops [子命令]" in help_text
         assert "/retry" in help_text and "/delete <会话id>" in help_text
         assert "/exit" in help_text and "/quit" not in help_text
         assert "Shift+Enter" not in help_text and "Ctrl+J" not in help_text
@@ -1440,9 +1448,11 @@ def test_prompt_slash_menu_enter_fills_parameterized_command_into_input(chat_env
                 lambda: getattr(session.default_buffer, "complete_state", None) is not None,
                 what="命令菜单弹出",
             )
-            # 向下移动到 /rename（第 6 项，索引 5）。
-            pipe.send_text("\x1b[B" * 5)
-            await _wait_until(lambda: app._menu_selected == 5, what="选中 /rename")
+            rename_index = [cmd for cmd, _ in chat.COMMANDS].index("/rename")
+            pipe.send_text("\x1b[B" * rename_index)
+            await _wait_until(
+                lambda: app._menu_selected == rename_index, what="选中 /rename"
+            )
 
             pipe.send_text("\r")
             await _wait_until(
@@ -1549,7 +1559,7 @@ def test_prompt_slash_menu_lives_in_toolbar_and_enter_executes_selected(chat_env
             try:
                 app._terminal_rows = lambda: 9
                 short = _plain(app._toolbar())
-                assert "/help" in short and "↓ 8 more" in short
+                assert "/help" in short and f"↓ {len(chat.COMMANDS) - 4} more" in short
                 assert len(short.split("\n")) == 6  # 顶分割线 + 4 个可见项 + more 提示
             finally:
                 app._terminal_rows = original_rows
@@ -1699,3 +1709,169 @@ def test_prompt_delete_confirms_with_empty_enter_and_escape_cancels(chat_env):
             await _stop_prompt(run_task, context, pipe, app)
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# 持续在线：真实轮次、tick 与 /loops 的运行层集成
+# ---------------------------------------------------------------------------
+
+
+def _chat_with_open_loops(temp_dir, recorder, runtime, *, no_memory_worker: bool = True):
+    buf = StringIO()
+    console = Console(
+        file=buf,
+        width=120,
+        highlight=False,
+        markup=False,
+        no_color=True,
+        force_terminal=False,
+        color_system=None,
+    )
+    args = SimpleNamespace(
+        hide_thinking=True,
+        no_memory_worker=no_memory_worker,
+        no_smooth=True,
+    )
+    app = MuseChat(
+        args,
+        "default",
+        console=console,
+        recorder=recorder,
+        open_loops=runtime,
+    )
+    return app, buf
+
+
+def test_chat_turns_drive_open_loop_suggest_confirm_act_and_feedback(chat_env, monkeypatch):
+    from muse.core.policy import PermissionPolicy
+
+    now = {"value": "2026-12-24T01:00:00+00:00"}
+    clock = lambda: now["value"]
+    store = SqliteMemoryStore(chat_env / "open_loops_chat.db")
+    recorder = EpisodeRecorder(store, scope="default", now=clock)
+    runtime = OpenLoopRuntime(
+        store,
+        scope="default",
+        policy=PermissionPolicy.from_rules(default="allow"),
+        clock=clock,
+    )
+
+    def fake_agent(messages, summary="", **kwargs):
+        messages.append({"role": "assistant", "content": "好的，收到。"})
+        return RunResult(
+            reply="好的，收到。",
+            steps=1,
+            reason="final_answer",
+            prompt_tokens=1,
+            completion_tokens=1,
+            summary="",
+        )
+
+    monkeypatch.setattr(chat, "run_agent", fake_agent)
+
+    async def scenario() -> None:
+        app, buf = _chat_with_open_loops(chat_env, recorder, runtime)
+        try:
+            app._start_turn("提醒我明天下午3点给客户回电话")
+            await app._turn_task
+            text = _strip_ansi(buf.getvalue())
+            assert "待确认承诺" in text
+            assert "确认后才会成为 active open loop" in text
+            candidate = runtime.service.list_candidates(scope="default")[0]
+            assert candidate.message_id in text
+
+            await app._handle_command("/loops", f"confirm {candidate.id}")
+            assert "已确认并持久化为 active open loop" in _strip_ansi(buf.getvalue())
+            loop = runtime.service.list_loops(scope="default")[0]
+            assert loop.status == "active" and loop.message_id == candidate.message_id
+
+            now["value"] = "2026-12-25T06:50:00+00:00"
+            await app._run_open_loop_tick()
+            after_tick = _strip_ansi(buf.getvalue())
+            assert "已发出提醒" in after_tick
+            assert "动作已发出，不代表这件事已完成" in after_tick
+            assert app.busy is False
+
+            app._start_turn("完成了")
+            await app._turn_task
+            final_text = _strip_ansi(buf.getvalue())
+            assert "结果已写回" in final_text and "已完成" in final_text
+            assert runtime.service.get_loop(loop.id).status == "completed"
+            assert runtime.service.list_outcomes(loop_id=loop.id)[0].action_id
+        finally:
+            await app._cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_prompt_lifecycle_runs_periodic_open_loop_ticks_and_loops_command(chat_env, monkeypatch):
+    monkeypatch.setattr(chat.CONFIG.memory.open_loops, "tick_interval_seconds", 0.02)
+
+    class StubRuntime:
+        def __init__(self) -> None:
+            self.ticks = 0
+            self.commands: list[str] = []
+
+        def tick(self) -> OpenLoopRuntimeResult:
+            self.ticks += 1
+            return OpenLoopRuntimeResult(lines=(f"后台 tick {self.ticks}",))
+
+        def handle_command(self, arg: str) -> OpenLoopRuntimeResult:
+            self.commands.append(arg)
+            return OpenLoopRuntimeResult(lines=(f"命令输出：{arg}",))
+
+        def observe_user_message(self, message) -> OpenLoopRuntimeResult:
+            return OpenLoopRuntimeResult()
+
+    runtime = StubRuntime()
+
+    async def scenario() -> None:
+        app, buf = _make_chat()
+        app.open_loops = runtime  # type: ignore[assignment]
+        run_task, context, pipe, session = await _start_prompt(app)
+        try:
+            await _wait_until(lambda: runtime.ticks >= 3, what="启动后周期 tick")
+            await _wait_until(
+                lambda: "后台 tick 1" in _strip_ansi(buf.getvalue()),
+                what="后台 tick 输出到终端",
+            )
+            await app._handle_command("/loops", "list")
+            assert runtime.commands == ["list"]
+            assert "命令输出：list" in _strip_ansi(buf.getvalue())
+            await _wait_until(lambda: app._tick_task is not None and not app._tick_task.done(), what="ticker 存活")
+        finally:
+            await _stop_prompt(run_task, context, pipe, app)
+        assert app._cleaned and app._tick_task is None
+        stopped_at = runtime.ticks
+        await asyncio.sleep(0.08)
+        assert runtime.ticks == stopped_at, "退出后 ticker 不能继续触发"
+
+    asyncio.run(scenario())
+
+
+def test_chat_auto_enables_open_loops_only_for_real_runtime_and_config(chat_env):
+    store = SqliteMemoryStore(chat_env / "auto_open_loops.db")
+    recorder = EpisodeRecorder(store, scope="default")
+    buf = StringIO()
+    console = Console(
+        file=buf,
+        width=120,
+        highlight=False,
+        markup=False,
+        no_color=True,
+        force_terminal=False,
+        color_system=None,
+    )
+    args = SimpleNamespace(hide_thinking=True, no_memory_worker=False, no_smooth=True)
+    app = MuseChat(args, "default", console=console, recorder=recorder)
+    assert isinstance(app.open_loops, OpenLoopRuntime)
+    assert app.open_loops.service.scope == recorder.scope
+    assert "开启（每" in app._status_text() and "/loops 查看" in app._status_text()
+    # 构造器本身不启动 worker；测试收尾不触发记忆 worker 的磁盘工作。
+    args.no_memory_worker = True
+    asyncio.run(app._cleanup())
+
+    disabled_args = SimpleNamespace(hide_thinking=True, no_memory_worker=True, no_smooth=True)
+    disabled = MuseChat(disabled_args, "disabled-check", console=console, recorder=recorder)
+    assert disabled.open_loops is None
+    assert "持续跟进：关闭" in disabled._status_text()
