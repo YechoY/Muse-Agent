@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from muse.memory.models import MemoryItem
+from muse.memory.contracts.models import MemoryItem
 
 
 @dataclass(frozen=True)

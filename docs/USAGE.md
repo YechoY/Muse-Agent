@@ -24,7 +24,7 @@ uv run muse --list-sessions      # 列出已保存会话
 - 回复过程中输入普通文本并回车会入队，在下一个安全边界并入当前任务。`Esc` 或 `/stop` 停止当前任务；运行中 `Ctrl+C` 同样会停止。空闲时 `Ctrl+C` 1.5 秒内按两次退出；`Ctrl+D`、`/exit` 或 `exit` 退出。
 - `/help` 查看命令；`/sessions` 查看会话，`/resume <id>` 切换，`/rename <新id>` 重命名，`/new [id]` 新建，`/export [路径]` 导出 Markdown，`/delete <会话id>` 删除（按 `Enter` 或 `y` 确认，按 `Esc` 取消，不能删除当前会话）；`/status` 查看状态，`/thinking [on|off]` 开关思考过程，`/stop` 停止当前任务。`/retry` 把上一条用户消息填回输入框，编辑后按 `Enter` 重新发送；旧回复不会从终端回滚，历史不回退。
 - 命令历史保存在 `data/cli_history.jsonl`，最多 200 条。`--hide-thinking` 可在启动时关闭思考过程显示；`NO_COLOR=1` 关闭颜色输出。
-- `--plain` 使用旧纯文本 REPL：运行中可输入一行新消息，在下一个安全边界并入当前任务；不支持本节常驻终端的命令菜单、会话命令等交互式功能。
+- `--plain` 使用旧纯文本 REPL：运行中可输入一行新消息，在下一个安全边界并入当前任务；运行中按 `Ctrl+C` 会先把取消信号交给正在运行的工具（`run_command` 据此终止整棵子进程树），再保存会话并退出；不支持本节常驻终端的命令菜单、会话命令等交互式功能。
 
 `data/` 与 `reports/` 为本地数据目录，不入库；确定性单测不依赖它们。
 
@@ -40,6 +40,61 @@ uv run muse --list-sessions      # 列出已保存会话
 - 任意配置项可用环境变量覆盖，对应关系在 `src/muse/config.py` 的 `ENV_OVERRIDES`。`MUSE_CONFIG` 可指向另一份 YAML。
 - 密钥只从环境变量读，不写进 YAML。
 - 四个顶层记忆变量仍可直接覆盖：`MEMORY_TOP_K`、`MEMORY_USE_VECTORS`、`MEMORY_CONTEXT_MAX_CHARS`、`MEMORY_PINNED_TOP_N`；嵌套的 `memory.recall.quota.*`、`memory.recall.disclosure.*`、`memory.conflict.*`、`memory.reflection.*`、`memory.procedures.*` 的常用开关/模型/阈值也各有 `MEMORY_*` 覆盖项；其余直接改 YAML。不要同时在代码和 YAML 各写一份默认值。
+
+### 本机命令执行（`run_command`，默认关闭）
+
+内置工具 `run_command` 让交互式 CLI 里的 Muse 能真实执行本机命令（`git`、`python`、`pytest`、包管理器等，经系统 shell 执行；Windows 上默认经 PowerShell 解释）。**默认关闭，且默认不信任任何工作区**；模型不能替用户开启或写入信任。
+
+**这不是沙箱。** 信任后命令以你当前用户的权限直接在本机运行：
+
+- 可以读取或修改工作区以外的文件（其它项目、用户目录、系统里你有权限的一切）；
+- 可以访问网络、启动其它程序；
+- 能读取你当前用户可见的环境变量和配置（可能包含密钥）。Muse 的工具日志、错误信息和返回内容不会转储环境变量或配置，但**没有密钥隔离**；
+- 参数 `cwd` 只是默认工作目录与基本参数校验，**不是权限边界**；Muse 不会宣称命令被限制在工作区或某个容器里。
+
+开启与撤销（只面向交互式 CLI）：
+
+1. 由你本人在 `config/muse.yaml` 把 `run_command.enabled` 改为 `true` 并重启 Muse。默认是 `false`，此时 `run_command` 一律拒绝。
+2. 在常驻终端（`uv run muse`）输入 `/trust`：显示「这不是沙箱」的完整风险说明、总开关状态和当前工作区的信任状态。确认风险后输入 `/trust yes`，才会把**当前工作区路径**写入信任文件并持久化。`/trust list` 查看已信任路径；`/trust` 不会因为“用户已经开了总开关”就自动信任某个工作区。
+3. 信任后，在这个交互式 CLI 里 `run_command` 直接执行，不再逐条询问。
+4. `/untrust` 撤销当前工作区的信任并立即持久化：之后新发起的 `run_command` 会被拒绝（正在运行的命令用 `/stop` 终止）。信任绑定到规范化后的真实路径——换工作区、换路径都不会自动沿用。`--plain` 纯文本 REPL 沿用同一权限门，但不提供 `/trust` / `/untrust` 命令。
+
+边界与约束：
+
+- **只用于交互式 CLI + 已信任工作区**。主动任务、Open Loop 等后台路径不继承这份信任：它们沿用 `proactive.*` 策略（默认 `ask`），即使审批规则放行、或历史审批记录允许，没有交互式 `InteractiveToolGate` 给出的窄授权时 `run_command` 仍会拒绝执行。信任不是 `cap:execute` 级通配：插件、MCP 或其它声明了 `execute` 能力的工具不会因此被放行。
+- 交互式 CLI 的每次工具调用先过 `interactive.*` 策略（`default_action` / `allow` / `ask` / `deny`，工具名或 `cap:<能力>` 规则；默认 `default_action: allow`，沿用旧行为）。策略为 `deny` 的工具直接拒绝；策略为 `ask` 的工具**不会被执行**——交互式 CLI 没有一次性批准界面，该次调用只返回“需要批准”的提示；策略为 `allow` 的 `run_command` 仍必须同时满足 `run_command.enabled: true` 且当前工作区被显式信任。其它工具（如 `write_file`）只受 `interactive.*` 策略约束，不因工作区被信任而改变。
+- 参数：`command`（必填字符串，交给系统 shell 解释执行：Windows 上为 PowerShell，非 Windows 为 `/bin/sh`）；`cwd`（可选，默认当前工作区；相对路径按当前工作区解析，须存在且是目录）；`timeout_seconds`（可选，默认 `run_command.default_timeout_seconds`=60 秒；大于 `run_command.max_timeout_seconds`=300 秒的请求会被截断到上限并在结果里说明）；`mode`（可选，`"wait"` 为默认，`"detach"` 仅 Windows，用于打开独立窗口 / 常驻程序，见下一节）。命令非交互：stdin 关闭（DEVNULL），没有 TTY；需要交互输入的命令会读到 EOF 或失败。
+- **Windows 默认 shell 是 PowerShell**：`mode="wait"` 与需要 shell 包装的 `mode="detach"` 都优先 PowerShell 7 的 `pwsh`（参数 `-NoLogo -NoProfile -NonInteractive`，不读用户 / 系统 profile），找不到 `pwsh` 才回退 Windows PowerShell 5.1 的 `powershell.exe`；两者都没有时拒绝执行，**不会静默回退 `cmd.exe`**。命令字符串原样作为单个 `-Command` 参数传入，不拼宿主机 shell 命令行；按 PowerShell 语法解释（管道、分号、引号、变量、多行、中文按 PowerShell 语义；`&&` 是 PowerShell 7 语法，在 5.1 下会报语法错误）。`git`、`python`、`pytest`、包管理器等真实程序可直接运行；`cmd` 内建命令需显式写 `cmd.exe /c ...`，例如 `cmd.exe /c dir`。Windows Store 版 `pwsh` 在 PATH 上是应用执行别名，会先解析到真实 `pwsh.exe` 再启动（用别名启动器会把真实进程放到 Job 之外，无法保证进程树清理）。
+- **退出码与输出解码**：PowerShell 下命令成功（`$?` 为真）返回 0；命令失败（`$?` 为 false）时，若 `$LASTEXITCODE` 是非零整数就返回它，否则返回 1。显式的 `exit N` 直接返回 N，不会走到这段判断；原生命令正常结束时返回它自己的退出码。`$LASTEXITCODE` 是 PowerShell 的全局状态，会保留更早的原生命令留下的值：先前原生命令失败、随后 cmdlet 也失败时（例如 `cmd.exe /c exit 5; Write-Error "later-cmdlet-failure"`）返回的是先前的 5，不能据此区分最后失败的是原生命令还是 cmdlet——本工具不承诺 cmdlet 报错固定返回 1。只有当前没有非零 `$LASTEXITCODE` 的失败（如单独一个 `Write-Error`、命令不存在、`throw`）才返回 1。失败不会被报成成功。输出先按 UTF-8 解码，不是合法 UTF-8 时按系统首选编码解码并替换坏字节（中文 Windows 为 GBK/cp936）：PowerShell 7 和原生程序写出的 UTF-8 中文 / 符号按原样返回，只输出 GBK 的程序走回退解码。
+- 超时、`/stop`、`Ctrl+C` 或退出时会终止整棵子进程树（`--plain` 中 `Ctrl+C` 同样如此：`_run_plain` 把每轮的取消事件传给 `run_agent`，捕获 `KeyboardInterrupt` 时先发出取消再保存会话退出）。Windows：子进程以 `CREATE_SUSPENDED` 启动并纳入 Job Object 后才恢复运行；超时/取消用 `TerminateJobObject` 结束整个 Job，命令正常结束后关闭 Job 也会结束仍留在后台的残留后代；无法创建或加入 Job Object 时拒绝执行，而不是运行一个无法清理的进程。POSIX：对独立进程组先 `SIGTERM`，宽限后 `SIGKILL`。命令自己脱离进程组（如 `setsid` 再 fork）时 POSIX 上无法追踪；Windows 上以 Job Object 为准。
+- 非零退出码、超时、取消都如实返回为失败（不是成功）；stdout 和 stderr 分别保留、不丢失。返回给模型的输出受 `run_command.max_output_chars`（默认 4000）和 `agent.max_tool_chars` 共同约束：超长时保留开头和结尾、中间省略并给出截断提示（截断是提示信息，不代表命令成功或失败）。
+- `run_command` 声明 `retry_safe=False`：失败或超时不会自动重试，也不会被重试逻辑当作可安全重放的调用。
+- 返回与错误信息不附带环境变量、配置或密钥；但命令本身仍可读取你有权限访问的环境和文件，这是本机直接执行的固有权能，不是隔离。
+- `run_tool` 对其它普通工具的超时仍只是“不再等待”，不保证中止其线程；这与 `run_command` 的进程树清理是两套机制。
+
+### 打开独立窗口 / 常驻程序：`run_command(mode="detach")`（仅 Windows）
+
+`run_command` 的默认模式 `mode="wait"` 会把命令放进带 `KILL_ON_JOB_CLOSE` 的 Windows Job Object，命令结束时（包括 `start "" wt -d ...` 这种返回 0 的情况）会连带结束它的后代，所以不能用它来“打开一个终端窗口”。需要独立窗口时用同一个工具的 `mode="detach"`；没有第二个终端工具，也不给 `start` / `wt` / `explorer` 开特例，不放宽 `mode="wait"` 或普通命令的后代清理。
+
+- **可用条件与 `run_command(mode="wait")` 相同**：交互式 CLI、`run_command.enabled: true`、当前工作区已通过 `/trust yes` 显式信任，并经过交互式权限策略（`interactive.*`）。主动任务、Open Loop 以及 `cap:execute` 级通配不会让它自动可用；未授权、未启用或未信任时直接拒绝，不启动任何进程。`detach` 与 `wait` 共用同一个信任和授权，不单独审批。
+- **只在用户明确要求“打开终端 / 窗口 / 文件夹 / 带界面的程序”，或明确要求把常驻进程交给用户接管时由模型调用**：不用于构建、测试或任何需要结果 / 退出码的普通命令（这些用 `mode="wait"`）。仍由 `command` 给出要启动的程序和参数；`cwd` 规则与 `wait` 相同（默认当前已信任工作区；也可以是工作区外路径——`cwd` 只是启动目录，不是权限边界）。`mode` 只接受 `"wait"`（默认）或 `"detach"`；`detach` 不接受 `timeout_seconds`（传了就是参数错误，不启动进程）。
+- **启动方式**：第一个 token 能解析到程序（PATH 或显式路径）时不经 shell，直接启动该程序；否则（`.cmd` / `.bat`、无法解析到程序的 PowerShell 函数 / 别名 / 语法等）交给 shell 包装：与 `wait` 同一规则优先 `pwsh`，找不到才回退 `powershell.exe`（`-NoLogo -NoProfile -NonInteractive -Command ...`，不会回退 `cmd.exe`；此时 PID 是 PowerShell 包装层，不是它启动的程序或窗口的 PID）。`cmd.exe /c ...` 可作为命令显式写出。控制台程序用 `CREATE_NEW_CONSOLE` 得到自己的可交互控制台（不接 Muse 的 TTY，不捕获 stdout/stderr）；GUI 子系统程序（PE subsystem=2）不创建额外控制台，stdin/stdout/stderr 设为 DEVNULL（不接 Muse 的终端和管道，也不捕获）。所有 `detach` 进程带 `CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB`，**不加入 `run_command` 的 Job Object**。沿用当前用户环境；不捕获、也不返回它的输出或退出码。
+- **独立于 Muse**：`detach` 进程不受 Muse 管理，不会因调用返回、工具超时、任务截止、`/stop`、`Ctrl+C` 或 Muse 退出而被结束，也不进入 `run_command` 正常结束时的 Job 清理。需要关闭时由用户自己关闭窗口或退出程序。
+- **报告口径（不是成功确认）**：启动后只观察约 1 秒（`_DETACH_OBSERVE_SECONDS`）。观察窗口内以非零退出码退出 → 明确失败并报告退出码；以退出码 0 退出（例如请求交给了已有实例）→ 按失败返回，只报告“启动失败（无法确认持续运行）”，不声称已打开窗口；观察窗口结束时仍存活 → 返回 `[状态] 启动请求已发出（mode=detach，未确认持续运行）：观察 1.0s 内进程仍存活；无法确认它会持续运行，也无法确认窗口已经出现。...`。这表示启动请求已发出且当时尚未退出，**不是**已确认启动或成功：不保证窗口已打开，也不保证进程之后仍会持续运行——稍后才退出的一次性命令同样会先得到这个“无法确认”的报告（它退出后不会补报退出码）。探活本身失败（例如 `poll` 报错）→ 明确按“无法确认它是否存活”处理，不报告启动成功。返回里会说明 PID 对应哪一层进程（直接启动的程序 / PowerShell 包装层 `pwsh` 或 `powershell`）；如果这个可执行文件是启动器或应用执行别名，实际程序 / 窗口可能是它的子进程、PID 不同，本工具不做确认。`retry_safe=False`，失败不会自动重试。
+- **同样不是沙箱**：`detach` 启动的程序拥有与你当前用户相同的权限（工作区外的文件、网络、环境变量），`cwd` 只决定启动目录；它之后运行什么不受 Muse 工具权限约束。
+
+示例（模型调用形态）：用户明确说“打开一个终端”时，用 `run_command(command="powershell.exe -NoLogo -NoExit", mode="detach")` 或 `run_command(command="cmd.exe /k", mode="detach")`——这类应会保持运行，但工具只报告“启动请求已发出、观察约 1 秒内仍存活、无法确认持续运行或窗口已出现”，并不确认窗口真的打开。`wt.exe` / `start "" wt ...` 这类启动器通常把请求交给已有实例后立即以退出码 0 退出，本工具会按失败返回“无法确认持续运行”（窗口可能已经出现，但不能当作确认成功）；这不影响 `mode="wait"` 跑构建/测试。
+
+相关配置（`config/muse.yaml`，通常只需改 `run_command.enabled`）：
+
+| 配置项 | 默认 | 说明 |
+| --- | --- | --- |
+| `run_command.enabled` | `false` | 总开关；关闭时 `run_command` 一律拒绝 |
+| `run_command.trust_file` | `data/run_command_trust.json` | 显式信任记录（相对项目根目录；JSON 含 `version` 与 `trusted_workspaces` 路径列表；由 `/trust yes` 写入、`/untrust` 更新） |
+| `run_command.default_timeout_seconds` | `60` | 未指定 `timeout_seconds` 时的默认超时（秒） |
+| `run_command.max_timeout_seconds` | `300` | 硬上限，不得小于默认超时；超出的请求被截断到该值 |
+| `run_command.max_output_chars` | `4000` | 返回给模型的 stdout+stderr 字符预算 |
+| `interactive.default_action` / `.allow` / `.ask` / `.deny` | `allow` / `[]` / `[]` / `[]` | 交互式 CLI 的工具策略（工具名或 `cap:<能力>`，同一层级 `deny` > `ask` > `allow`）；主动任务仍用 `proactive.*` |
 
 ## 2. 主动任务与持续跟进（Open Loop）
 
@@ -145,17 +200,17 @@ settings:
 
 ```bash
 # 手动推进到期的记忆任务（默认使用配置的 data/memory/memory.db）
-uv run python -m muse.memory.worker --max-jobs 1
+uv run python -m muse.memory.ingest.worker --max-jobs 1
 
 # 可选：开启向量融合（config/muse.yaml 的 memory.use_vectors: true）后建索引
-uv run python -m muse.memory.vectors index        # 只补没有向量的 active 记忆
-uv run python -m muse.memory.vectors index --force
+uv run python -m muse.memory.storage.vectors index        # 只补没有向量的 active 记忆
+uv run python -m muse.memory.storage.vectors index --force
 
-# 可读导出、快照与回滚（快照不包含派生向量；恢复后重建 FTS）
-uv run python -m muse.memory.portable export --format markdown -o reports/memory-export.md
-uv run python -m muse.memory.portable snapshot create --name handoff
-uv run python -m muse.memory.portable snapshot list
-uv run python -m muse.memory.portable snapshot restore <快照.json> --yes
+# 可读导出、快照与回滚（仅记忆条目与历史；不含 Open Loop 与派生向量，恢复后重建 FTS）
+uv run python -m muse.memory.evolution.portable export --format markdown -o reports/memory-export.md
+uv run python -m muse.memory.evolution.portable snapshot create --name handoff
+uv run python -m muse.memory.evolution.portable snapshot list
+uv run python -m muse.memory.evolution.portable snapshot restore <快照.json> --yes
 
 # 程序记忆（SOP）的命令由 muse-memory 子命令提供；先看 --help
 uv run muse-memory procedure --help
@@ -168,7 +223,7 @@ uv run muse-memory procedure --help
 - 程序记忆（SOP）：`ProcedureService` 把有原文证据的流程保存为版本化 `draft`，经人工 `approve` 才 `active`，支持 revise/retire/record outcome；`memory_search(kind="procedure")` 或 `memory_get(proc_...)` 查生效流程。流程由显式调用起草，只作为建议，不自动执行。
 - worker 消费 `extract_episode` / `resolve_scope` / `reflect_scope` 作业：抽取候选先校验封存原文 hash，再经 `MemoryService` 校验证据、去重、取代或争议判定；每个候选结果记在 `memory_candidates`。`resolve_scope` 将通过白名单与阈值校验的疑似冲突标为 `disputed`；`reflect_scope` 在跨独立 Episode 的证据检查通过后写入 `insight`。worker 在已注册类型间按到期时间公平认领，租约与退避可配置。可通过 `muse-memory-worker` 手动运行，CLI 启动和退出时有界推进；`muse --no-memory-worker` 关闭自动推进。
 - 召回读取：system prompt 的 `build_memory_prompt` 与 `memory_search` 共用 `assemble_memory_context`。常驻画像只取 `identity/preference` 且 `importance>=4`；相关记忆按 FTS/词面、可选向量、激活分与证据强度竞争，按 `context_max_chars` 装入并记录 `dropped`；`disputed` 单列并要求先向用户澄清。默认只允许 `sensitivity=normal`，`private/local_only` 不进入默认上下文，也不发云端 embedding。自动召回按 `memory.recall.quota.*` 对类型/主题限流；默认只返回紧凑卡（`memory.recall.disclosure.*`，96 字，附 `memory_get` 提示），完整内容/证据/链接由 `memory_get` 取。显式 `memory_search` 不走自动召回配额。
-- `memory_followup(memory_id, at)` 要求记忆为 active、时间晚于当前，同一记忆与时间只创建一次任务；到点后由 `muse-proactive tick` 按策略与审批执行。快照恢复是回滚：恢复旧值并重建 FTS。
+- `memory_followup(memory_id, at)` 要求记忆为 active、时间晚于当前，同一记忆与时间只创建一次任务；到点后由 `muse-proactive tick` 按策略与审批执行。快照恢复是回滚：恢复旧值并重建 FTS；**快照只覆盖记忆条目与历史，不包含 Open Loop 的状态、候选、审批、动作、outcome，也不包含派生向量**。恢复后旧 Open Loop 可能仍引用已回滚的记忆或流程。
 
 ### 记忆配置位置
 

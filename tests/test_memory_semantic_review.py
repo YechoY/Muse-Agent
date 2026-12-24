@@ -9,16 +9,16 @@ from pathlib import Path
 import pytest
 
 from muse import config as muse_config
-from muse.memory.episodes import EpisodeRecorder, list_evidence, list_links
-from muse.memory.extractor import ExtractionBatch
-from muse.memory.jobs import claim_due_job, enqueue_job, list_jobs
-from muse.memory.models import (
+from muse.memory.ingest.episodes import EpisodeRecorder, list_evidence, list_links
+from muse.memory.ingest.extractor import ExtractionBatch
+from muse.memory.storage.jobs import claim_due_job, enqueue_job, list_jobs
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     MemoryItem,
     now_iso,
 )
-from muse.memory.semantic_review import (
+from muse.memory.ingest.semantic_review import (
     ConflictBatch,
     ConflictFinding,
     ReflectionBatch,
@@ -26,9 +26,9 @@ from muse.memory.semantic_review import (
     parse_conflict_response,
     parse_reflection_response,
 )
-from muse.memory.service import EvidenceRef, MemoryService
-from muse.memory.store import SqliteMemoryStore
-from muse.memory.worker import (
+from muse.memory.ingest.service import EvidenceRef, MemoryService
+from muse.memory.storage.store import SqliteMemoryStore
+from muse.memory.ingest.worker import (
     MemoryWorker,
     ReflectScopeHandler,
     ResolveScopeHandler,

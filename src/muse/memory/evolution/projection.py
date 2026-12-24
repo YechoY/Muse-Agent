@@ -9,16 +9,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from muse.memory.entities import SELF_ENTITY_KEY, normalize_entity_key
-from muse.memory.episodes import EpisodeRecorder, MemoryEvidence, list_evidence
-from muse.memory.kinds import kind_of
-from muse.memory.models import (
+from muse.memory.contracts.entities import SELF_ENTITY_KEY, normalize_entity_key
+from muse.memory.ingest.episodes import EpisodeRecorder, MemoryEvidence, list_evidence
+from muse.memory.contracts.kinds import kind_of
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     MemoryItem,
 )
-from muse.memory.service import MemoryService
-from muse.memory import repository
+from muse.memory.ingest.service import MemoryService
+from muse.memory.storage import repository
 
 
 _VISIBLE = {STATUS_ACTIVE, STATUS_DISPUTED}
@@ -72,7 +72,7 @@ class MemoryProjectionService:
 
     def __init__(self, store: Any | None = None, *, scope: str = "default") -> None:
         if store is None:
-            from muse.memory.store import get_store
+            from muse.memory.storage.store import get_store
 
             store = get_store()
         self.store = store

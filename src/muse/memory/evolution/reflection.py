@@ -10,21 +10,21 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_INVALIDATED,
     MemoryItem,
     MemoryStore,
     now_iso,
 )
-from muse.memory.pipeline import (
+from muse.memory.ingest.pipeline import (
     WriteResult,
     expire_due,
     invalidate_dependents,
     normalize_text,
     write_memory,
 )
-from muse.memory.store import get_store
+from muse.memory.storage.store import get_store
 
 REVIEW_CONFIDENCE = 0.5
 REVIEW_COLD_DAYS = 30

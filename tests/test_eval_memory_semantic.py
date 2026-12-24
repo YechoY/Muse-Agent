@@ -14,8 +14,8 @@ from muse.eval.memory_semantic import (
     evaluate_conflicts,
     evaluate_reflections,
 )
-from muse.memory.kinds import MEMORY_KINDS
-from muse.memory.semantic_review import (
+from muse.memory.contracts.kinds import MEMORY_KINDS
+from muse.memory.ingest.semantic_review import (
     ConflictBatch,
     ConflictFinding,
     ReflectionBatch,

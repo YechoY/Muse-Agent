@@ -16,15 +16,15 @@ import math
 import re
 from typing import Callable, Iterable
 
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     PROFILE_CATEGORIES,
     STATUS_ACTIVE,
     MemoryItem,
     MemoryStore,
 )
-from muse.memory.pipeline import expire_due
-from muse.memory.store import get_store
-from muse.memory.tokenize import build_match_query, query_tokens
+from muse.memory.ingest.pipeline import expire_due
+from muse.memory.storage.store import get_store
+from muse.memory.storage.tokenize import build_match_query, query_tokens
 
 PROFILE_TOP_N = 5
 PROFILE_MIN_IMPORTANCE = 4
@@ -140,7 +140,7 @@ def recall_memories(
 
     result = [active_by_id[i] for i in ranked_ids if i in active_by_id][:top_k]
     if touch and result:
-        from muse.memory.models import now_iso
+        from muse.memory.contracts.models import now_iso
 
         try:
             store.touch([m.id for m in result], now_iso())
@@ -198,7 +198,7 @@ def build_memory_prompt(
     下面的 ``recall_memories/recall_profile/recall_all`` 仍是 v3 排序实现，
     供显式 legacy 查询与向量评测使用。
     """
-    from muse.memory.recall_assembly import assemble_memory_context
+    from muse.memory.recall.recall_assembly import assemble_memory_context
 
     # 保留旧 facade 的依赖注入约定：测试/调用方 monkeypatch 的是本模块的 get_store。
     store = store or get_store()

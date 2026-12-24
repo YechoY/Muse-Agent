@@ -11,16 +11,16 @@ from pathlib import Path
 import pytest
 
 from muse import config as muse_config
-from muse.memory.episodes import EpisodeRecorder
-from muse.memory.models import (
+from muse.memory.ingest.episodes import EpisodeRecorder
+from muse.memory.contracts.models import (
     PROCEDURE_ACTIVE,
     PROCEDURE_DRAFT,
     PROCEDURE_RETIRED,
 )
-from muse.memory.procedures import ProcedureService
-from muse.memory.recall_assembly import assemble_memory_context
-from muse.memory.service import EvidenceRef
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.evolution.procedures import ProcedureService
+from muse.memory.recall.recall_assembly import assemble_memory_context
+from muse.memory.ingest.service import EvidenceRef
+from muse.memory.storage.store import SqliteMemoryStore
 from muse.tools import memory as memory_tools
 
 

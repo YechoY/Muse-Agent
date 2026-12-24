@@ -22,9 +22,9 @@ from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from muse import config as muse_config
-from muse.memory.episodes import list_evidence
-from muse.memory.kinds import SENSITIVITIES, kind_of
-from muse.memory.models import (
+from muse.memory.ingest.episodes import list_evidence
+from muse.memory.contracts.kinds import SENSITIVITIES, kind_of
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     MemoryItem,
@@ -32,8 +32,8 @@ from muse.memory.models import (
     Procedure,
     now_iso,
 )
-from muse.memory.pipeline import DEFAULT_SCOPE, _parse_iso, expire_due
-from muse.memory.tokenize import build_match_query, query_tokens
+from muse.memory.ingest.pipeline import DEFAULT_SCOPE, _parse_iso, expire_due
+from muse.memory.storage.tokenize import build_match_query, query_tokens
 
 logger = logging.getLogger(__name__)
 
@@ -370,7 +370,7 @@ def assemble_memory_context(
     ``embedder`` 只做可选的查询相似度；没有向量时只走 FTS/词重叠。向量
     查询失败同样不会阻塞主流程。默认只读取 ``normal`` 敏感级的记忆。
     """
-    from muse.memory.store import get_store
+    from muse.memory.storage.store import get_store
 
     store = store or get_store()
     now_s = now or now_iso()
@@ -652,7 +652,7 @@ def assemble_memory_context(
     recalled_procedures: tuple[Procedure, ...] = ()
     if q and top_k > 0 and recall_cfg.procedure_top_k > 0:
         try:
-            from muse.memory.procedures import ProcedureService, procedure_card
+            from muse.memory.evolution.procedures import ProcedureService, procedure_card
 
             candidates_for_procedures = ProcedureService(
                 store=store, scope=scope

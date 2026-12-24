@@ -9,20 +9,20 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.entities import normalize_entity_key
-from muse.memory.episodes import EpisodeRecorder
-from muse.memory.extractor import (
+from muse.memory.contracts.entities import normalize_entity_key
+from muse.memory.ingest.episodes import EpisodeRecorder
+from muse.memory.ingest.extractor import (
     EvidenceCandidate,
     ExtractionBatch,
     ExtractionCandidate,
     parse_extraction_response,
 )
-from muse.memory.kinds import LINK_RELATIONS
-from muse.memory.models import STATUS_ACTIVE, STATUS_SUPERSEDED
-from muse.memory.projection import MemoryProjectionService
-from muse.memory.service import MemoryService
-from muse.memory.store import SqliteMemoryStore
-from muse.memory.worker import MemoryWorker
+from muse.memory.contracts.kinds import LINK_RELATIONS
+from muse.memory.contracts.models import STATUS_ACTIVE, STATUS_SUPERSEDED
+from muse.memory.evolution.projection import MemoryProjectionService
+from muse.memory.ingest.service import MemoryService
+from muse.memory.storage.store import SqliteMemoryStore
+from muse.memory.ingest.worker import MemoryWorker
 from muse.tools import memory as memory_tools
 
 

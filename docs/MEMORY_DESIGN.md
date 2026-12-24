@@ -54,7 +54,7 @@ Muse 的长期记忆是一个基于 SQLite 的本地记忆层：Episodes 保存�
 - 配额：`memory.recall.quota.*` 对类型和主题限流；候选用完时允许少于 `top_k`，不删除记忆。
 - 披露：默认返回带 `id/kind/摘要/证据数/时间` 的紧凑卡，`memory_get(id)` 返回正文、证据、链接、状态与 history；`disclosure.enabled=false` 返回完整正文。
 - 隐私：默认只读取 `sensitivity=normal`。`private/local_only` 不进入自动 prompt，也不发给云端 embedding；`local_only` 始终不出本机。
-- 向量：`memory.use_vectors=false` 默认关闭；启用后 FTS/向量用 RRF 融合，可用 `muse.memory.vectors index` 建索引。
+- 向量：`memory.use_vectors=false` 默认关闭；启用后 FTS/向量用 RRF 融合，可用 `muse.memory.storage.vectors index` 建索引。
 
 ## 4. 关系、自我模型与程序记忆
 
@@ -102,7 +102,7 @@ Open Loop 是个人承诺 / 未完成事项的最小持续在线闭环，不新�
 
 ## 8. 快照与导出
 
-`muse.memory.portable` 提供 Markdown/JSONL 导出与 JSON 快照。快照包含 items/history；恢复在一个事务里替换目标 scope、重建 FTS，并依赖查询重建向量。scope 级快照只影响该 scope。恢复是回滚，不合并。
+`muse.memory.evolution.portable` 提供 Markdown/JSONL 导出与 JSON 快照。快照只包含 `memory_items` 与 `memory_history`，不含 Open Loop 的状态、候选、审批、动作、outcome，也不含派生向量；恢复在一个事务里替换目标 scope、重建 FTS，并依赖查询重建向量。恢复后旧 Open Loop 可能仍引用已回滚的记忆或流程。scope 级快照只影响该 scope；恢复是回滚，不合并。
 
 ## 9. 验证
 
@@ -110,7 +110,7 @@ Open Loop 是个人承诺 / 未完成事项的最小持续在线闭环，不新�
 - 47 条构造集：Recall@8 100%、MRR 0.9206。
 - 真实 LLM 抽取（28 个场景，deepseek-flash）：必需记忆 26/26、精确 case 28/28、陷阱泄漏 0、证据可核对率 100%。
 - 真实 LLM 语义审校（18+8 个场景）：冲突 Recall 17/17、精确 18/18；反思正例 5/5、负例误报 0/3。
-- 全量回归：**478 passed**（2026-12-24，本机）。详细口径与评测命令见 [eval.md](eval.md)。
+- 全量回归：**529 passed, 1 skipped**（2026-12-24，本机）。详细口径与评测命令见 [eval.md](eval.md)。
 
 ## 10. 后续方向
 

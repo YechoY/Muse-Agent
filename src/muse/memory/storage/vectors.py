@@ -4,8 +4,8 @@
 不引入新的客户端依赖；没有配密钥时直接抛错，由调用方降级到 FTS。
 
 用法：
-    python -m muse.memory.vectors index          # 为没有向量的 active 记忆补向量
-    python -m muse.memory.vectors index --force  # 全部重建
+python -m muse.memory.storage.vectors index          # 为没有向量的 active 记忆补向量
+python -m muse.memory.storage.vectors index --force  # 全部重建
 
 开关在 config/muse.yaml 的 memory.use_vectors（默认 false）；
 开启但还没建索引时，recall_memories 会查不到向量并自动退化为 FTS。
@@ -16,8 +16,8 @@ from __future__ import annotations
 import argparse
 from typing import Callable
 
-from muse.memory.pipeline import build_keywords
-from muse.memory.store import SqliteMemoryStore, get_store
+from muse.memory.ingest.pipeline import build_keywords
+from muse.memory.storage.store import SqliteMemoryStore, get_store
 
 
 class CloudEmbedder:

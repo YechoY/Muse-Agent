@@ -31,14 +31,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from muse.memory.models import MemoryItem
-from muse.memory.pipeline import forget_memory, write_memory
+from muse.memory.contracts.models import MemoryItem
+from muse.memory.ingest.pipeline import forget_memory, write_memory
 from muse.memory.recall import (
     build_memory_prompt,
     recall_memories,
     recall_profile,
 )
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUT_DIR = PROJECT_ROOT / "reports"

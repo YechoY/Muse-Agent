@@ -10,7 +10,7 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from muse.memory.episodes import MemoryEvidence, _row_to_evidence
+from muse.memory.ingest.episodes import MemoryEvidence, _row_to_evidence
 
 
 def supporting_quotes(conn: Any, memory_id: str) -> list[str]:

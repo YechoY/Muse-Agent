@@ -24,8 +24,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from muse.config import DATA_DIR
-from muse.memory.models import MemoryItem, MemoryStore
-from muse.memory.schema import INDEX_SQL, ITEM_COLUMNS, TABLES_SQL
+from muse.memory.contracts.models import MemoryItem, MemoryStore
+from muse.memory.contracts.schema import INDEX_SQL, ITEM_COLUMNS, TABLES_SQL
 
 MEMORY_FILE = Path(os.getenv("MUSE_MEMORY_FILE") or DATA_DIR / "memory" / "memory.db")
 
@@ -347,7 +347,7 @@ class SqliteMemoryStore(MemoryStore):
         after: str | None = None,
         reason: str | None = None,
     ) -> None:
-        from muse.memory.models import now_iso
+        from muse.memory.contracts.models import now_iso
 
         with self._lock:
             self._conn.execute(
@@ -374,7 +374,7 @@ class SqliteMemoryStore(MemoryStore):
     # ------------------------------------------------------------------ vectors
 
     def put_embedding(self, memory_id: str, model: str, vector: list[float]) -> None:
-        from muse.memory.models import now_iso
+        from muse.memory.contracts.models import now_iso
 
         blob = array("f", vector).tobytes()
         with self._lock:

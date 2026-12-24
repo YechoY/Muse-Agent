@@ -13,13 +13,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from muse import config as muse_config
-from muse.memory.episodes import (
+from muse.memory.ingest.episodes import (
     MemoryEvidence,
     list_evidence,
     list_links,
 )
-from muse.memory.entities import normalize_entity_key
-from muse.memory.kinds import (
+from muse.memory.contracts.entities import normalize_entity_key
+from muse.memory.contracts.kinds import (
     AUTHORITATIVE_SOURCE_KINDS,
     CONFLICTABLE_KINDS,
     EVIDENCE_RELATIONS,
@@ -33,7 +33,7 @@ from muse.memory.kinds import (
     validate_sensitivity,
     validate_source_kind,
 )
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     STATUS_EXPIRED,
@@ -43,7 +43,7 @@ from muse.memory.models import (
     new_id,
     now_iso,
 )
-from muse.memory.pipeline import (
+from muse.memory.ingest.pipeline import (
     _compute_expiry,
     _parse_iso,
     build_keywords,
@@ -53,8 +53,8 @@ from muse.memory.pipeline import (
     normalize_subject,
     normalize_text,
 )
-from muse.memory import repository
-from muse.memory.tokenize import build_match_query
+from muse.memory.storage import repository
+from muse.memory.storage.tokenize import build_match_query
 
 
 def _ws(text: Any) -> str:
@@ -102,7 +102,7 @@ class _ResolvedEvidence:
 class MemoryService:
     def __init__(self, store: Any | None = None, *, scope: str = "default", now=now_iso) -> None:
         if store is None:
-            from muse.memory.store import get_store
+            from muse.memory.storage.store import get_store
 
             store = get_store()
         self.store = store
@@ -135,7 +135,7 @@ class MemoryService:
             return
         if item.status != STATUS_ACTIVE:
             return
-        from muse.memory.jobs import enqueue_job
+        from muse.memory.storage.jobs import enqueue_job
 
         enqueue_job(
             self.store,

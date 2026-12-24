@@ -8,18 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.kinds import MEMORY_KINDS
-from muse.memory.models import (
+from muse.memory.contracts.kinds import MEMORY_KINDS
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     STATUS_EXPIRED,
     MemoryItem,
     new_id,
 )
-from muse.memory.pipeline import build_keywords
-from muse.memory.recall_assembly import assemble_memory_context
-from muse.memory.store import SqliteMemoryStore
-from muse.memory.vectors import index_memories
+from muse.memory.ingest.pipeline import build_keywords
+from muse.memory.recall.recall_assembly import assemble_memory_context
+from muse.memory.storage.store import SqliteMemoryStore
+from muse.memory.storage.vectors import index_memories
 
 
 @pytest.fixture

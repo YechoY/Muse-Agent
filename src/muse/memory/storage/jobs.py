@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from muse.memory.models import now_iso
+from muse.memory.contracts.models import now_iso
 
 JOB_TYPES = frozenset(
     {"extract_episode", "resolve_scope", "reflect_scope", "reindex", "expire_due", "purge"}

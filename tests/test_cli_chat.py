@@ -43,8 +43,8 @@ from muse.core.session import (
     save_session,
     session_exists,
 )
-from muse.memory.episodes import EpisodeRecorder
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.ingest.episodes import EpisodeRecorder
+from muse.memory.storage.store import SqliteMemoryStore
 
 
 @pytest.fixture

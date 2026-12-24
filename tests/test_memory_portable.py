@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory import portable
-from muse.memory.pipeline import write_memory
+from muse.memory.evolution import portable
+from muse.memory.ingest.pipeline import write_memory
 from muse.memory.recall import recall_memories
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 
 
 @pytest.fixture

@@ -1,4 +1,4 @@
-"""v4 工具面：原文可检索、证据写入、纠正、反思、遗忘、隐私与 schema。"""
+"""记忆工具面：原文可检索、证据写入、纠正、反思、遗忘、隐私与 schema。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.episodes import EpisodeRecorder
-from muse.memory.models import STATUS_ACTIVE, STATUS_EXPIRED, STATUS_INVALIDATED, STATUS_SUPERSEDED
-from muse.memory.service import MemoryService
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.ingest.episodes import EpisodeRecorder
+from muse.memory.contracts.models import STATUS_ACTIVE, STATUS_EXPIRED, STATUS_INVALIDATED, STATUS_SUPERSEDED
+from muse.memory.ingest.service import MemoryService
+from muse.memory.storage.store import SqliteMemoryStore
 from muse.tools import memory as memory_tools
 
 
@@ -20,7 +20,7 @@ from muse.tools import memory as memory_tools
 def tmp_path():
     base = Path(__file__).resolve().parent / "_tmp"
     base.mkdir(exist_ok=True)
-    directory = base / ("v4_tools_" + uuid.uuid4().hex)
+    directory = base / ("memory_tool_" + uuid.uuid4().hex)
     directory.mkdir()
     try:
         yield directory

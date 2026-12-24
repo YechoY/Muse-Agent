@@ -43,7 +43,7 @@ def _memory_embedder():
 
         if not cfg.CONFIG.memory.use_vectors:
             return None
-        from muse.memory.vectors import current_embedder
+        from muse.memory.storage.vectors import current_embedder
 
         return current_embedder()
     except Exception:

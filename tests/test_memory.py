@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.models import MemoryItem, new_id
-from muse.memory.pipeline import (
+from muse.memory.contracts.models import MemoryItem, new_id
+from muse.memory.ingest.pipeline import (
     forget_memory,
     list_memories,
     memory_history,
@@ -23,7 +23,7 @@ from muse.memory.recall import (
     recall_profile,
     render_memories,
 )
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 
 
 @pytest.fixture
@@ -322,8 +322,8 @@ def test_tool_remember_search_correct_forget(store, monkeypatch):
     """工具只通过 v4 证据链操作：记住、检索、纠正、忘记。"""
     import json
 
-    from muse.memory.episodes import EpisodeRecorder
-    from muse.memory.service import MemoryService
+    from muse.memory.ingest.episodes import EpisodeRecorder
+    from muse.memory.ingest.service import MemoryService
     from muse.tools import memory as tools_mem
 
     monkeypatch.setattr(tools_mem, "get_store", lambda: store)
@@ -386,8 +386,8 @@ def test_tool_schema_generation_has_new_fields():
 
 
 def test_core_legacy_facade_save_and_load(store, monkeypatch):
-    monkeypatch.setattr("muse.memory.pipeline.get_store", lambda: store)
-    monkeypatch.setattr("muse.memory.recall.get_store", lambda: store)
+    monkeypatch.setattr("muse.memory.ingest.pipeline.get_store", lambda: store)
+    monkeypatch.setattr("muse.memory.recall.recall.get_store", lambda: store)
     legacy = __import__("muse.core.memory", fromlist=["load_facts"])
     assert legacy.load_facts() == []
     msg = legacy.save_fact("用户目标")

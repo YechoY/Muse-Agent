@@ -14,9 +14,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from muse import config as muse_config
-from muse.memory.entities import normalize_entity_key
-from muse.memory.episodes import Episode, EpisodeMessage
-from muse.memory.kinds import MEMORY_KINDS
+from muse.memory.contracts.entities import normalize_entity_key
+from muse.memory.ingest.episodes import Episode, EpisodeMessage
+from muse.memory.contracts.kinds import MEMORY_KINDS
 
 EXTRACTABLE_KINDS = ("identity", "preference", "fact")
 PROMPT_VERSION = "memory-extract-prompt.v2"

@@ -43,8 +43,9 @@ from muse.core.session import (
     session_exists,
 )
 from muse.core.steering import SteeringInbox
-from muse.memory.episodes import EpisodeRecorder
+from muse.memory.ingest.episodes import EpisodeRecorder
 from muse.persona.muse import build_system_prompt
+from muse.tools.command import interactive_tool_gate
 
 # 语义色板：淡紫负责焦点，正文用柔和的淡紫白；思考、工具、代码各有安静的色相，
 # 不再整屏纯白。绿色只报成功，红色只报失败；元信息用比正文暗一档的灰紫。
@@ -576,7 +577,7 @@ def _run_plain(args: argparse.Namespace, session_id: str) -> None:
         # 下次启动/退出或手动执行 `muse-memory-worker` 时继续。
         def _catch_up_memory() -> None:
             try:
-                from muse.memory.worker import build_memory_worker
+                from muse.memory.ingest.worker import build_memory_worker
 
                 build_memory_worker(store=recorder.store).drain(
                     scope="default", max_jobs=1
@@ -636,6 +637,7 @@ def _run_plain(args: argparse.Namespace, session_id: str) -> None:
                 console=console,
                 smooth=not args.no_smooth,
             )
+            cancel_event = threading.Event()
             try:
                 result = run_agent(
                     messages,
@@ -645,8 +647,13 @@ def _run_plain(args: argparse.Namespace, session_id: str) -> None:
                     on_tool=renderer.tool,
                     steering_inbox=_drain_for_agent,
                     on_steer=renderer.steer,
+                    tool_gate=interactive_tool_gate(),
+                    cancel_event=cancel_event,
                 )
             except KeyboardInterrupt:
+                # Ctrl+C 先通知正在运行的工具（run_command 会据此终止整棵子进程树），
+                # 再保存会话退出；否则工具线程里的命令会继续跑到超时。
+                cancel_event.set()
                 renderer.close()
                 renderer.say("已中断当前运行，保留了已进行的对话。")
                 # 本轮被中断时没有新结果，保留上一份已成功生成的摘要。
@@ -681,7 +688,7 @@ def _run_plain(args: argparse.Namespace, session_id: str) -> None:
         if episode_id is not None and not args.no_memory_worker:
             # 会话结束是抽取触发器；只处理一项，积压留给下次启动或手动 worker。
             try:
-                from muse.memory.worker import build_memory_worker
+                from muse.memory.ingest.worker import build_memory_worker
 
                 build_memory_worker(store=recorder.store).drain(
                     scope="default", max_jobs=1

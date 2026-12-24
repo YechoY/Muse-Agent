@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any
 
 from muse.memory.followup import schedule_memory_followup
-from muse.memory.pipeline import forget_memory, write_memory
-from muse.memory.portable import (
+from muse.memory.ingest.pipeline import forget_memory, write_memory
+from muse.memory.evolution.portable import (
     create_snapshot,
     export_jsonl,
     export_markdown,
@@ -25,7 +25,7 @@ from muse.memory.portable import (
     restore_snapshot,
 )
 from muse.memory.recall import build_memory_prompt, recall_memories
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 from muse.proactive.engine import ProactiveEngine
 from muse.proactive.store import ProactiveStore
 

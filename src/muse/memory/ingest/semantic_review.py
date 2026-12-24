@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from muse import config as muse_config
-from muse.memory.episodes import MemoryEvidence
-from muse.memory.models import MemoryItem
+from muse.memory.ingest.episodes import MemoryEvidence
+from muse.memory.contracts.models import MemoryItem
 
 CONFLICT_PROMPT_VERSION = "memory-conflict-prompt.v1"
 REFLECTION_PROMPT_VERSION = "memory-reflection-prompt.v1"

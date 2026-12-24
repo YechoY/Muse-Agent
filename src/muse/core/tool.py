@@ -1,7 +1,10 @@
+import contextvars
 import inspect
+import threading
+import time
 from concurrent.futures.thread import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
-from typing import Any, Callable, Iterable, get_type_hints
+from typing import Any, Callable, Iterable, Literal, get_args, get_origin, get_type_hints
 from muse.core.capabilities import CAPABILITY_ATTR, Capability, normalize_capabilities
 from pydantic import BaseModel, ValidationError, create_model
 
@@ -26,6 +29,30 @@ _models: dict[str, type[BaseModel]] = {}
 
 _retry_safe: dict[str, bool] = {}
 
+# 自己管理超时和取消的工具（目前只有 run_command）：它们需要真正终止子进程，
+# 不能只靠“不再等待线程结果”。这些工具拿到的 timeout 就是本次任务剩余时间，
+# 不再被通用 TOOL_TIMEOUT 截短；工具内部用 current_tool_cancel_events() 和
+# current_tool_deadline() 感知调用方取消 / 任务截止时间。
+_timeout_managed: dict[str, bool] = {}
+
+_cancel_events: contextvars.ContextVar[tuple[threading.Event, ...]] = contextvars.ContextVar(
+    "muse_tool_cancel_events", default=()
+)
+_tool_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "muse_tool_deadline", default=None
+)
+
+
+def current_tool_cancel_events() -> tuple[threading.Event, ...]:
+    """当前工具调用可用的取消信号（调用方传入的 + 框架内部超时用的）。"""
+    return _cancel_events.get()
+
+
+def current_tool_deadline() -> float | None:
+    """当前工具调用必须返回的 monotonic 截止时间；None 表示调用方没设。"""
+    return _tool_deadline.get()
+
+
 _executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tool")
 
 def _build_model(func: ToolFunc) -> type[BaseModel]:
@@ -38,7 +65,24 @@ def _build_model(func: ToolFunc) -> type[BaseModel]:
             fields[name] = (anno, ...)
         else:
             fields[name] = (anno, param.default)
-    return create_model(f"{func.__name__.title()}Args",**fields)
+    return create_model(f"{func.__name__.title()}Args", **fields)
+
+
+def _literal_schema(py_type: Any) -> dict[str, Any]:
+    """Literal[...] 参数在 schema 里明确列出允许值（enum），而不是只给 string。"""
+    values = list(get_args(py_type))
+    if all(isinstance(value, str) for value in values):
+        kind = "string"
+    elif all(isinstance(value, bool) for value in values):
+        kind = "boolean"
+    elif all(isinstance(value, int) for value in values):
+        kind = "integer"
+    else:
+        kind = None
+    schema: dict[str, Any] = {"enum": values}
+    if kind is not None:
+        schema = {"type": kind, **schema}
+    return schema
 
 
 def build_spec(func: ToolFunc, name: str | None = None) -> dict[str, Any]:
@@ -51,7 +95,10 @@ def build_spec(func: ToolFunc, name: str | None = None) -> dict[str, Any]:
     required: list[str] = []
     for param_name, param in inspect.signature(func).parameters.items():
         py_type = hints.get(param_name, str)
-        properties[param_name] = {"type": _TYPE_MAP.get(py_type, "string")}
+        if get_origin(py_type) is Literal:
+            properties[param_name] = _literal_schema(py_type)
+        else:
+            properties[param_name] = {"type": _TYPE_MAP.get(py_type, "string")}
         if param.default is inspect.Parameter.empty:
             required.append(param_name)
 
@@ -74,12 +121,17 @@ def tool(
     *,
     retry_safe: bool = True,
     capabilities: Iterable[Capability | str] | Capability | str | None = None,
+    timeout_managed: bool = False,
 ):
     """注册工具。retry_safe=False 表示有副作用；capabilities 是策略判断用的能力标签。"""
+    if timeout_managed and retry_safe:
+        raise ValueError("timeout_managed 工具必须声明 retry_safe=False")
+
     def register(fn: ToolFunc) -> ToolFunc:
         _tools[fn.__name__] = (build_spec(fn), fn)
         _models[fn.__name__] = _build_model(fn)
         _retry_safe[fn.__name__] = retry_safe
+        _timeout_managed[fn.__name__] = timeout_managed
         if capabilities is not None:
             setattr(fn, CAPABILITY_ATTR, normalize_capabilities(capabilities))
         return fn
@@ -95,6 +147,7 @@ def register_tool(
     name: str | None = None,
     retry_safe: bool = True,
     capabilities: Iterable[Capability | str] | Capability | str | None = None,
+    timeout_managed: bool = False,
 ) -> ToolFunc:
     """严格注册一个工具：名字已存在就抛 ValueError，不静默覆盖。
 
@@ -106,6 +159,7 @@ def register_tool(
     _tools[tool_name] = (build_spec(func, name=tool_name), func)
     _models[tool_name] = _build_model(func)
     _retry_safe[tool_name] = retry_safe
+    _timeout_managed[tool_name] = timeout_managed
     if capabilities is not None:
         setattr(func, CAPABILITY_ATTR, normalize_capabilities(capabilities))
     return func
@@ -129,6 +183,7 @@ def register_external_tool(
     _tools[tool_name] = (spec, func)
     _models[tool_name] = model
     _retry_safe[tool_name] = retry_safe
+    _timeout_managed[tool_name] = False
     if capabilities is not None:
         setattr(func, CAPABILITY_ATTR, normalize_capabilities(capabilities))
 
@@ -143,6 +198,7 @@ def unregister_tool(name: str) -> None:
     _tools.pop(name, None)
     _models.pop(name, None)
     _retry_safe.pop(name, None)
+    _timeout_managed.pop(name, None)
 
 
 """    
@@ -192,11 +248,17 @@ def get_func(name: str) -> ToolFunc:
     return _tools[name][1]
 
 
-def run_tool(name: str, arguments: dict[str, Any], timeout: float | None = None) -> Any:
+def run_tool(
+    name: str,
+    arguments: dict[str, Any],
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> Any:
     """校验入参后执行工具；参数不合法时抛 InvalidArgumentError，超时按副作用区分
 
     timeout 默认用 TOOL_TIMEOUT；任务级超时可以让调用方传入更小的剩余时间。
-    注意：超时只是不再等待结果，已经在线程里运行的函数无法被 Python 强行中止。
+    普通工具超时只是不再等待结果，已经在线程里运行的函数无法被 Python 强行中止；
+    声明了 timeout_managed 的工具自己负责在超时/取消时清理（例如终止子进程树）。
     """
     if name not in _tools:
         raise InvalidArgumentError(f"未知工具：{name}（可用工具：{', '.join(sorted(_tools))}）")
@@ -204,7 +266,6 @@ def run_tool(name: str, arguments: dict[str, Any], timeout: float | None = None)
     model = _models.get(name)
     if model is None:
         raise FatalToolError(f"工具 {name} 没有注册入参模型")
-    limit = TOOL_TIMEOUT if timeout is None else min(timeout, TOOL_TIMEOUT)
     try:
         parsed = model(**arguments)
     except ValidationError as exc:
@@ -217,6 +278,35 @@ def run_tool(name: str, arguments: dict[str, Any], timeout: float | None = None)
     # exclude_unset：只把调用方真正给出的参数交给工具函数，
     # 其余交给函数自己的默认值（对 MCP 工具也意味着不往 server 发 null）
     kwargs = parsed.model_dump(exclude_unset=True)
+
+    if _timeout_managed.get(name, False):
+        internal_cancel = threading.Event()
+        events = (internal_cancel,) if cancel_event is None else (cancel_event, internal_cancel)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        event_token = _cancel_events.set(events)
+        deadline_token = _tool_deadline.set(deadline)
+        try:
+            # contextvars 的 token 绑定在当前上下文；先 set 再复制一份上下文交给
+            # 工作线程，本线程随即恢复原值，工作线程的副本里保留这两个信号。
+            ctx = contextvars.copy_context()
+        finally:
+            _tool_deadline.reset(deadline_token)
+            _cancel_events.reset(event_token)
+        future = _executor.submit(ctx.run, func, **kwargs)
+        wait_limit = None if timeout is None else timeout + 5.0
+        try:
+            return future.result(timeout=wait_limit)
+        except FuturesTimeout as exc:
+            internal_cancel.set()
+            future.cancel()
+            raise FatalToolError(
+                f"{name} 超过 {timeout:.1f} 秒仍未返回，已发出终止信号；不要重试，先确认它到底改成了什么样"
+            ) from exc
+        except BaseException:
+            internal_cancel.set()
+            raise
+
+    limit = TOOL_TIMEOUT if timeout is None else min(timeout, TOOL_TIMEOUT)
     future = _executor.submit(func, **kwargs)
     try:
         return future.result(timeout=limit)

@@ -42,9 +42,9 @@ muse-eval-memory-loop = "muse.eval.memory_loop:main"
 muse-eval-memory-extract = "muse.eval.memory_extract:main"
 muse-eval-memory-semantic = "muse.eval.memory_semantic:main"
 muse-proactive = "muse.app.proactive_cli:main"
-muse-memory-index = "muse.memory.vectors:main"
-muse-memory = "muse.memory.portable:main"
-muse-memory-worker = "muse.memory.worker:main"
+muse-memory-index = "muse.memory.storage.vectors:main"
+muse-memory = "muse.memory.evolution.portable:main"
+muse-memory-worker = "muse.memory.ingest.worker:main"
 
 [dependency-groups]
 dev = [

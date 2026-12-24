@@ -13,18 +13,18 @@ import json
 
 from muse.core.capabilities import Capability
 from muse.core.tool import tool
-from muse.memory.episodes import (
+from muse.memory.ingest.episodes import (
     EpisodeMessage,
     EpisodeRecorder,
     list_evidence,
     search_episodes,
 )
-from muse.memory.kinds import MEMORY_KINDS, validate_kind
-from muse.memory.models import STATUS_ACTIVE, STATUS_DISPUTED
-from muse.memory.projection import MemoryProjectionService
-from muse.memory.recall_assembly import _render, assemble_memory_context
-from muse.memory.service import EvidenceRef, MemoryService
-from muse.memory.store import get_store
+from muse.memory.contracts.kinds import MEMORY_KINDS, validate_kind
+from muse.memory.contracts.models import STATUS_ACTIVE, STATUS_DISPUTED
+from muse.memory.evolution.projection import MemoryProjectionService
+from muse.memory.recall.recall_assembly import _render, assemble_memory_context
+from muse.memory.ingest.service import EvidenceRef, MemoryService
+from muse.memory.storage.store import get_store
 
 _KIND_ALIASES = {
     "profile": "identity",
@@ -69,7 +69,7 @@ def _parse_time_range(value: str) -> tuple[str | None, str | None]:
             if end:
                 dt = dt.replace(hour=23, minute=59, second=59, microsecond=999999)
             return dt.isoformat()
-        from muse.memory.pipeline import _parse_iso
+        from muse.memory.ingest.pipeline import _parse_iso
 
         return _parse_iso(text, field="time_range").astimezone(timezone.utc).isoformat()
 
@@ -177,7 +177,7 @@ def memory_search(
     if kind_filter in {None, "procedure"}:
         try:
             from muse import config as muse_config
-            from muse.memory.procedures import ProcedureService, procedure_card
+            from muse.memory.evolution.procedures import ProcedureService, procedure_card
 
             procedures = ProcedureService(store).search_procedures(q, limit=limit)
             if start is not None or end is not None:
@@ -258,7 +258,7 @@ def memory_get(id: str) -> str:
         return json.dumps(payload, ensure_ascii=False, indent=2, default=str)
 
     if target.startswith("proc_"):
-        from muse.memory.procedures import ProcedureService
+        from muse.memory.evolution.procedures import ProcedureService
 
         detail = ProcedureService(store).get_procedure(target)
         if detail is None:
@@ -473,7 +473,7 @@ def memory_consolidate(scope: str = "") -> str:
                    ORDER BY updated_at DESC LIMIT 3""",
                 (s,),
             ).fetchall()
-        from muse.memory.procedures import ProcedureService
+        from muse.memory.evolution.procedures import ProcedureService
 
         procedures = ProcedureService(store, scope=s).list_procedures(limit=1000)
         procedure_active = sum(p.status == "active" for p in procedures)
@@ -513,7 +513,7 @@ def memory_procedure_propose(
     """把用户明确要求记住的可复用流程草拟成程序记忆（SOP draft）。name 是短标题；when_to_use 是何时参考它；body_md 是步骤正文（Markdown 文本，不是可执行代码）；evidence_quote 是当前用户原话的逐字引文，留空自动取最近一条用户消息。只会创建 draft，不会被召回/注入/执行；需用户另行显式 approval 变成 active。仅在用户要求记下方法/流程/习惯时调用。"""
     try:
         store = get_store()
-        from muse.memory.procedures import ProcedureService
+        from muse.memory.evolution.procedures import ProcedureService
 
         evidence = _evidence_for_quote(store, evidence_quote)
         procedure = ProcedureService(store).propose_procedure(

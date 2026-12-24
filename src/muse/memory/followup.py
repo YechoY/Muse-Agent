@@ -9,8 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from muse.memory.models import STATUS_ACTIVE, MemoryStore
-from muse.memory.store import get_store
+from muse.memory.contracts.models import STATUS_ACTIVE, MemoryStore
+from muse.memory.storage.store import get_store
 from muse.proactive.engine import ProactiveEngine
 from muse.proactive.models import Task, iso_time, parse_time
 

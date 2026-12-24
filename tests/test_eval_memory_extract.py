@@ -13,13 +13,13 @@ from muse.eval.memory_extract import (
     _norm,
     evaluate,
 )
-from muse.memory.extractor import (
+from muse.memory.ingest.extractor import (
     EvidenceCandidate,
     ExtractionBatch,
     ExtractionCandidate,
     build_extraction_messages,
 )
-from muse.memory.kinds import MEMORY_KINDS
+from muse.memory.contracts.kinds import MEMORY_KINDS
 
 
 class _GoldExtractor:

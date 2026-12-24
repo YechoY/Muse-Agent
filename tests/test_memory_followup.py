@@ -10,8 +10,8 @@ from pathlib import Path
 import pytest
 
 from muse.memory.followup import schedule_memory_followup
-from muse.memory.pipeline import forget_memory, write_memory
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.ingest.pipeline import forget_memory, write_memory
+from muse.memory.storage.store import SqliteMemoryStore
 from muse.proactive.engine import ProactiveEngine
 from muse.proactive.store import ProactiveStore
 

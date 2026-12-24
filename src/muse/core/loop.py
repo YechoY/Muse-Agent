@@ -26,6 +26,7 @@ from muse.core.policy import PendingToolAction, PolicyAction, ToolAuthorization
 from muse.core.tool import get_specs, run_tool
 from muse.core.trace import log_event
 from muse.llm import client
+from muse.tools.command import LOCAL_COMMAND_TOOLS, run_command_authorization
 
 
 RunReason = Literal[
@@ -492,6 +493,7 @@ def _run_agent(
                         f"arguments 必须是一个 JSON 对象，你给的是 {type(arguments).__name__}"
                     )
                 denied: ToolAuthorization | None = None
+                allow_local_command = False
                 if tool_gate is not None:
                     try:
                         decision = tool_gate(tc.function.name, arguments, tc.id)
@@ -514,6 +516,11 @@ def _run_agent(
                             denied = decision
                         elif decision.action != PolicyAction.ALLOW:
                             raise FatalToolError(f"未知权限动作：{decision.action!r}")
+                        else:
+                            # 只有交互式 gate 对内置 run_command 明确给出的窄授权才生效
+                            # （wait / detach 两种模式共用）；能力级 allow（如 cap:execute）
+                            # 或其它工具都不会走到本机执行。
+                            allow_local_command = bool(decision.allow_local_command)
                     elif decision is not None:
                         raise TypeError(
                             "tool_gate 必须返回 ToolAuthorization、PendingToolAction 或 None"
@@ -536,9 +543,15 @@ def _run_agent(
                         from muse.tools.rag import take_retrieval_diagnostics
 
                         take_retrieval_diagnostics()
-                    content = str(run_tool(
-                        tc.function.name, arguments, timeout=min(TOOL_TIMEOUT, remaining)
-                    ))
+                    with run_command_authorization(
+                        allow_local_command and tc.function.name in LOCAL_COMMAND_TOOLS
+                    ):
+                        content = str(run_tool(
+                            tc.function.name,
+                            arguments,
+                            timeout=remaining,
+                            cancel_event=cancel_event,
+                        ))
             except json.JSONDecodeError as exc:
                 ok, error = False, f"JSONDecodeError: {exc}"
                 content = (

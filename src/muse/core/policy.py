@@ -37,6 +37,9 @@ class ToolAuthorization:
     action: PolicyAction
     reason: str
     capabilities: tuple[str, ...] = ()
+    # 仅内置 run_command 使用的窄授权：交互式入口已确认“已启用且当前工作区受信任”。
+    # 它不是能力通配，不允许放行其它工具；后台任务/Open Loop 永远不会置 True。
+    allow_local_command: bool = False
 
 
 @dataclass(frozen=True)

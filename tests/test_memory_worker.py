@@ -9,18 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.episodes import EpisodeRecorder, list_evidence
-from muse.memory.extractor import (
+from muse.memory.ingest.episodes import EpisodeRecorder, list_evidence
+from muse.memory.ingest.extractor import (
     EvidenceCandidate,
     ExtractionBatch,
     ExtractionCandidate,
     ExtractionError,
 )
-from muse.memory.jobs import enqueue_job, get_job, list_jobs
-from muse.memory.models import STATUS_ACTIVE
-from muse.memory.service import MemoryService
-from muse.memory.store import SqliteMemoryStore
-from muse.memory.worker import ExtractEpisodeHandler, MemoryWorker, list_candidates
+from muse.memory.storage.jobs import enqueue_job, get_job, list_jobs
+from muse.memory.contracts.models import STATUS_ACTIVE
+from muse.memory.ingest.service import MemoryService
+from muse.memory.storage.store import SqliteMemoryStore
+from muse.memory.ingest.worker import ExtractEpisodeHandler, MemoryWorker, list_candidates
 
 
 class Clock:

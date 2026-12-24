@@ -373,6 +373,43 @@ class ProactiveConfig(_Section):
     max_tasks_per_tick: int = Field(default=8, gt=0)
 
 
+class RunCommandConfig(_Section):
+    """内置 run_command 的开关、工作区信任与资源上限。
+
+    默认关闭，且默认不信任任何工作区。enabled 只是总开关；真正执行还要求
+    交互式入口对**当前工作区路径**有显式信任记录。后台主动任务/Open Loop
+    不使用这份信任。详见 docs/USAGE.md 的「本机命令执行」一节。
+    """
+
+    enabled: bool = False
+    trust_file: str = "data/run_command_trust.json"
+    default_timeout_seconds: float = Field(default=60.0, gt=0)
+    max_timeout_seconds: float = Field(default=300.0, gt=0)
+    max_output_chars: int = Field(default=4000, ge=200)
+
+    @field_validator("max_timeout_seconds")
+    @classmethod
+    def _max_not_below_default(cls, value: float, info: ValidationInfo) -> float:
+        default = info.data.get("default_timeout_seconds")
+        if default is not None and value < default:
+            raise ValueError("run_command.max_timeout_seconds 不能小于 default_timeout_seconds")
+        return value
+
+
+class InteractiveConfig(_Section):
+    """交互式 CLI 的工具权限策略（默认保持旧行为：放行已注册工具）。
+
+    只影响交互式入口；后台主动任务/Open Loop 仍使用 proactive 策略。
+    可写 allow/ask/deny 工具名或 cap:xxx 能力规则；run_command 即使被策略放行，
+    还必须在 config 里显式启用并由用户在 /trust 中信任当前工作区才会执行。
+    """
+
+    default_action: str = "allow"
+    allow: list[str] = Field(default_factory=list)
+    ask: list[str] = Field(default_factory=list)
+    deny: list[str] = Field(default_factory=list)
+
+
 class PathsConfig(_Section):
     data_dir: str
     workspace: str
@@ -386,6 +423,8 @@ class MuseConfig(_Section):
     eval: EvalConfig = Field(default_factory=EvalConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     proactive: ProactiveConfig = Field(default_factory=ProactiveConfig)
+    run_command: RunCommandConfig = Field(default_factory=RunCommandConfig)
+    interactive: InteractiveConfig = Field(default_factory=InteractiveConfig)
     paths: PathsConfig
 
 

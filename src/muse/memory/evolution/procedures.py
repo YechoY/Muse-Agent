@@ -16,18 +16,18 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from muse import config as muse_config
-from muse.memory.episodes import MemoryEvidence, list_evidence, list_links
-from muse.memory.kinds import SENSITIVITIES, validate_sensitivity
-from muse.memory.models import (
+from muse.memory.ingest.episodes import MemoryEvidence, list_evidence, list_links
+from muse.memory.contracts.kinds import SENSITIVITIES, validate_sensitivity
+from muse.memory.contracts.models import (
     PROCEDURE_ACTIVE,
     PROCEDURE_DRAFT,
     PROCEDURE_RETIRED,
     Procedure,
     now_iso,
 )
-from muse.memory.service import EvidenceRef, MemoryService
-from muse.memory.store import get_store
-from muse.memory.tokenize import index_keywords, query_tokens
+from muse.memory.ingest.service import EvidenceRef, MemoryService
+from muse.memory.storage.store import get_store
+from muse.memory.storage.tokenize import index_keywords, query_tokens
 
 
 def _new_procedure_id() -> str:

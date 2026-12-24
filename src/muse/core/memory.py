@@ -1,8 +1,8 @@
 """长期记忆门面：实现拆到 muse.memory 包。
 
-- 契约与存储：muse.memory.models / store（SQLite + FTS5）
-- 写入管线：muse.memory.pipeline（去重、subject 冲突取代、更新、软删除）
-- 召回策略：muse.memory.recall（常驻 profile + 按需 FTS5/BM25 top-k）
+- 契约与存储：muse.memory.contracts.models / muse.memory.storage.store（SQLite + FTS5）
+- 写入管线：muse.memory.ingest.pipeline（去重、subject 冲突取代、更新、软删除）
+- 召回策略：muse.memory.recall.recall（常驻 profile + 按需 FTS5/BM25 top-k）
 这里保留少量旧函数名，避免破坏既有调用方。
 """
 

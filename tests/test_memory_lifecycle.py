@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.models import MemoryItem
-from muse.memory.pipeline import (
+from muse.memory.contracts.models import MemoryItem
+from muse.memory.ingest.pipeline import (
     expire_due,
     forget_memory,
     list_memories,
@@ -23,12 +23,12 @@ from muse.memory.recall import (
     recall_memories,
     render_memories,
 )
-from muse.memory.reflection import (
+from muse.memory.evolution.reflection import (
     consolidate_memories,
     create_reflection,
     memory_stats,
 )
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 
 
 @pytest.fixture
@@ -242,11 +242,11 @@ def test_consolidate_invalidates_reflection_when_any_evidence_is_unusable(store)
     ]
 
 
-def test_v4_tool_contract_roundtrip(store, monkeypatch):
+def test_tool_contract_roundtrip(store, monkeypatch):
     import json
 
-    from muse.memory.episodes import EpisodeRecorder
-    from muse.memory.service import MemoryService
+    from muse.memory.ingest.episodes import EpisodeRecorder
+    from muse.memory.ingest.service import MemoryService
     from muse.tools import memory as tools_mem
 
     monkeypatch.setattr(tools_mem, "get_store", lambda: store)

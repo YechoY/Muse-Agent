@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from muse.config import CONFIG, MemoryOpenLoopConfig
 from muse.app.open_loop_runtime import OpenLoopRuntime
 from muse.core.policy import PermissionPolicy
-from muse.memory.episodes import EpisodeRecorder
+from muse.memory.ingest.episodes import EpisodeRecorder
 from muse.memory.open_loops import (
     OpenLoopService,
     extract_title_correction,
@@ -25,7 +25,7 @@ from muse.memory.open_loops import (
     infer_feedback_kind,
     parse_due_text,
 )
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.storage.store import SqliteMemoryStore
 from muse.proactive.notify import FileNotifier
 
 # 2026-12-24 09:00 Asia/Shanghai

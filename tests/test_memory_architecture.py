@@ -7,7 +7,7 @@ REPO = Path(__file__).resolve().parents[1]
 
 
 def test_memory_service_does_not_execute_sql_directly() -> None:
-    source = (REPO / "src" / "muse" / "memory" / "service.py").read_text(
+    source = (REPO / "src" / "muse" / "memory" / "ingest" / "service.py").read_text(
         encoding="utf-8"
     )
     assert ".execute(" not in source
@@ -15,7 +15,7 @@ def test_memory_service_does_not_execute_sql_directly() -> None:
     assert ".executescript(" not in source
     assert "import sqlite3" not in source
 
-    repo_source = (REPO / "src" / "muse" / "memory" / "repository.py").read_text(
+    repo_source = (REPO / "src" / "muse" / "memory" / "storage" / "repository.py").read_text(
         encoding="utf-8"
     )
     for function in (

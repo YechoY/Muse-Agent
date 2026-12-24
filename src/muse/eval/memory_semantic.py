@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from muse import config as muse_config
-from muse.memory.episodes import MemoryEvidence
-from muse.memory.models import MemoryItem
-from muse.memory.semantic_review import (
+from muse.memory.ingest.episodes import MemoryEvidence
+from muse.memory.contracts.models import MemoryItem
+from muse.memory.ingest.semantic_review import (
     SemanticConflictDetector,
     SemanticReflectionProposer,
 )

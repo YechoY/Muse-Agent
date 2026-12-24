@@ -22,13 +22,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from muse.config import DATA_DIR
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     CATEGORY_ALIASES,
     STATUS_ACTIVE,
     MemoryItem,
     now_iso,
 )
-from muse.memory.store import SqliteMemoryStore, get_store
+from muse.memory.storage.store import SqliteMemoryStore, get_store
 
 SNAPSHOT_FORMAT = "muse-memory-snapshot"
 SNAPSHOT_VERSION = 1
@@ -454,8 +454,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "procedure":
-            from muse.memory.procedures import ProcedureService
-            from muse.memory.service import EvidenceRef
+            from muse.memory.evolution.procedures import ProcedureService
+            from muse.memory.ingest.service import EvidenceRef
 
             service = ProcedureService(store, scope=args.scope)
             command = args.procedure_command

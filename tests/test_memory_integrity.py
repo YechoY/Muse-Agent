@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from muse.memory.episodes import EpisodeRecorder, episode_content_hash, list_links
-from muse.memory.jobs import (
+from muse.memory.ingest.episodes import EpisodeRecorder, episode_content_hash, list_links
+from muse.memory.storage.jobs import (
     JobLeaseLostError,
     claim_due_job,
     enqueue_job,
@@ -21,15 +21,15 @@ from muse.memory.jobs import (
     get_job,
     list_jobs,
 )
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     STATUS_ACTIVE,
     STATUS_DISPUTED,
     STATUS_EXPIRED,
     STATUS_INVALIDATED,
     STATUS_SUPERSEDED,
 )
-from muse.memory.service import EvidenceRef, MemoryService
-from muse.memory.store import SqliteMemoryStore
+from muse.memory.ingest.service import EvidenceRef, MemoryService
+from muse.memory.storage.store import SqliteMemoryStore
 
 
 class Clock:
@@ -831,7 +831,7 @@ def test_legacy_memory_db_migrates_without_losing_rows(tmp_path):
     """旧库没有 expires_at/evidence 等列时，打开不能崩溃，也不能丢旧记忆。"""
     import sqlite3
 
-    from muse.memory.kinds import kind_of
+    from muse.memory.contracts.kinds import kind_of
 
     path = tmp_path / "memory.db"
     conn = sqlite3.connect(path)

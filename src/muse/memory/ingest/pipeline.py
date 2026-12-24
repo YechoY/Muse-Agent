@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from muse.memory.models import (
+from muse.memory.contracts.models import (
     CATEGORY_ALIASES,
     PROFILE_CATEGORIES,
     STATUS_ACTIVE,
@@ -33,8 +33,8 @@ from muse.memory.models import (
     new_id,
     now_iso,
 )
-from muse.memory.store import get_store
-from muse.memory.tokenize import index_keywords
+from muse.memory.storage.store import get_store
+from muse.memory.storage.tokenize import index_keywords
 
 VALID_CATEGORIES = set(CATEGORY_ALIASES)
 DEFAULT_SCOPE = "default"

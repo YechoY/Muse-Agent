@@ -21,9 +21,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from muse import config as muse_config
-from muse.memory.episodes import EpisodeRecorder, episode_content_hash, list_evidence
-from muse.memory.extractor import ExtractionBatch, MemoryExtractor
-from muse.memory.jobs import (
+from muse.memory.ingest.episodes import EpisodeRecorder, episode_content_hash, list_evidence
+from muse.memory.ingest.extractor import ExtractionBatch, MemoryExtractor
+from muse.memory.storage.jobs import (
     JobLeaseLostError,
     MemoryJob,
     claim_due_job,
@@ -32,14 +32,14 @@ from muse.memory.jobs import (
     finish_job,
     list_jobs,
 )
-from muse.memory.kinds import CONFLICTABLE_KINDS, kind_of
-from muse.memory.models import STATUS_ACTIVE, MemoryItem, now_iso
-from muse.memory.semantic_review import (
+from muse.memory.contracts.kinds import CONFLICTABLE_KINDS, kind_of
+from muse.memory.contracts.models import STATUS_ACTIVE, MemoryItem, now_iso
+from muse.memory.ingest.semantic_review import (
     ReflectionBatch,
     SemanticConflictDetector,
     SemanticReflectionProposer,
 )
-from muse.memory.service import EvidenceRef, MemoryService
+from muse.memory.ingest.service import EvidenceRef, MemoryService
 
 HANDLER_VERSION = "muse.memory.worker.extract_episode.v1"
 _UNSET = object()
@@ -662,7 +662,7 @@ class MemoryWorker:
         retry_after_seconds: int | None = None,
     ) -> None:
         if store is None:
-            from muse.memory.store import get_store
+            from muse.memory.storage.store import get_store
 
             store = get_store()
         self.store = store
@@ -868,7 +868,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    from muse.memory.store import SqliteMemoryStore, get_store
+    from muse.memory.storage.store import SqliteMemoryStore, get_store
 
     supplied_db = bool(args.db)
     store = SqliteMemoryStore(Path(args.db)) if supplied_db else get_store()

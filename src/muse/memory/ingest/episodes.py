@@ -8,7 +8,7 @@ import secrets
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
-from muse.memory.models import STATUS_EXPIRED, STATUS_INVALIDATED, MemoryItem, now_iso
+from muse.memory.contracts.models import STATUS_EXPIRED, STATUS_INVALIDATED, MemoryItem, now_iso
 
 VALID_ROLES = frozenset({"user", "assistant", "tool"})
 VALID_EPISODE_STATUSES = frozenset({"open", "sealed", "redacted"})
@@ -172,7 +172,7 @@ class EpisodeRecorder:
 
     def __init__(self, store: Any | None = None, *, scope: str = "default", now=now_iso) -> None:
         if store is None:
-            from muse.memory.store import get_store
+            from muse.memory.storage.store import get_store
 
             store = get_store()
         self.store = store
@@ -402,7 +402,7 @@ class EpisodeRecorder:
                    WHERE id = ? AND scope = ?""",
                 (now, final_summary, digest, episode.id, self.scope),
             )
-            from muse.memory.jobs import enqueue_job
+            from muse.memory.storage.jobs import enqueue_job
 
             enqueue_job(
                 self.store,
@@ -535,7 +535,7 @@ def _epoch(value: str | None) -> float | None:
     """把 ISO 时间转成可排序的 epoch；坏时间只影响排序，不让检索崩掉。"""
     if not value:
         return None
-    from muse.memory.pipeline import _parse_iso
+    from muse.memory.ingest.pipeline import _parse_iso
 
     try:
         return _parse_iso(value, field="time").timestamp()
@@ -559,8 +559,8 @@ def search_episodes(
     ``extract_episode`` 尚未运行，也能找到「上次说过什么」。
     默认只看 normal 敏感级；不返回 system/推理文本（它们从未入 Episode）。
     """
-    from muse.memory.pipeline import _parse_iso
-    from muse.memory.tokenize import query_tokens
+    from muse.memory.ingest.pipeline import _parse_iso
+    from muse.memory.storage.tokenize import query_tokens
 
     start_ts = _parse_iso(start, field="start").timestamp() if start else None
     end_ts = _parse_iso(end, field="end").timestamp() if end else None

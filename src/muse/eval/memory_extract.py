@@ -28,8 +28,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
-from muse.memory.episodes import Episode, EpisodeMessage
-from muse.memory.extractor import (
+from muse.memory.ingest.episodes import Episode, EpisodeMessage
+from muse.memory.ingest.extractor import (
     MemoryExtractor,
     build_extraction_messages,
 )

@@ -12,7 +12,7 @@ llm:
   timeout_seconds: 30
 
 agent:
-  max_tokens: 20000        # 单次任务的 token 预算（输入+输出）
+  max_tokens: 60000        # 单次任务的 token 预算（输入+输出）
   max_run_seconds: 120     # 单次任务的全局超时
   max_steps: 5             # 一次任务最多几轮模型调用
   max_turns: 8             # 上下文保留最近几轮对话
@@ -29,6 +29,37 @@ plugins:
   enabled: true
   dirs:
     - plugins
+
+# 内置 run_command（交互式 CLI 的本机命令执行）。默认关闭，且默认不信任任何工作区。
+# 这不是沙箱：信任后命令以当前用户权限在本机直接运行，可读写工作区外的文件、访问网络和你当前用户的环境变量（可能含密钥，没有密钥隔离）。
+# 开启步骤：
+#   1) 把 enabled 改为 true 并重启 Muse；
+#   2) 在常驻终端输入 /trust 查看风险，再用 /trust yes 显式信任当前工作区；撤销用 /untrust。信任只绑定该工作区路径，记录在 trust_file（一般位于 data/ 下，不入库），不会沿用到其它工作区或后台主动任务 / Open Loop。
+# Windows 下 run_command 的 mode="detach"（仅当用户明确要求打开窗口 / 终端 / 常驻程序时用；
+# 只观察约 1 秒（窗口内退出按失败返回；仍存活只报“启动请求已发出、当时仍存活”，不确认持续运行或窗口已出现）；
+# 脱离 run_command 的 Job、不捕获输出、不随 Muse 退出；
+# 不接受 timeout_seconds）复用同一个 enabled 总开关和当前工作区信任，后台路径同样不可用。
+# Windows 上命令默认由 PowerShell 解释：优先 PowerShell 7 的 pwsh（-NoLogo -NoProfile -NonInteractive），
+# 找不到 pwsh 才回退 Windows PowerShell 5.1 的 powershell.exe，不会静默回退 cmd.exe；
+# cmd 内建命令需显式 cmd.exe /c ...。wait 与需要 shell 包装的 detach 遵循同一规则。
+# 输出先按 UTF-8 解码，不是合法 UTF-8 时按系统首选编码解码（中文 Windows 为 GBK/cp936）。
+run_command:
+  enabled: false
+  trust_file: data/run_command_trust.json
+  default_timeout_seconds: 60     # 模型未指定 timeout_seconds 时的默认超时（秒）
+  max_timeout_seconds: 300        # 硬上限：更大的 timeout_seconds 会被截断到该值并说明
+  max_output_chars: 4000          # 返回给模型的 stdout+stderr 字符预算（超长保留首尾、中间省略并提示）
+
+# 交互式 CLI 的工具权限策略（工具名或 cap:<能力> 规则；同一层级 deny > ask > allow）。
+# 只影响交互式入口，主动任务 / Open Loop 仍用 proactive.* 策略。
+# 默认沿用旧行为：default_action=allow。策略要求 ask 的工具在交互式 CLI 中不会执行
+# （没有一次性批准界面），deny 直接拒绝。run_command 即使被策略放行，也还必须
+# run_command.enabled=true 且当前工作区被 /trust 显式信任才会执行。
+interactive:
+  default_action: allow
+  allow: []
+  ask: []                         # 例如 [write_file]：交互式 CLI 里写文件也先拒绝/提示需批准
+  deny: []
 
 rag:
   chroma_dir: data/rag/chroma        # 相对项目根目录或绝对路径
@@ -74,7 +105,7 @@ eval:
 
 memory:
   top_k: 8                # 每轮按当前输入按需召回的条数（不含常驻 profile）
-  use_vectors: false      # 开启后与 FTS5 用 RRF 融合；需先跑 `python -m muse.memory.vectors index`
+  use_vectors: false      # 开启后与 FTS5 用 RRF 融合；需先跑 `python -m muse.memory.storage.vectors index`
   context_max_chars: 2400 # 注入 system prompt 的记忆段字符上限（含稳定画像和冲突提示）
   pinned_top_n: 5         # 每轮常驻的稳定身份/偏好画像上限（不计入 top_k）
   recall:
