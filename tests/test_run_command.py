@@ -335,8 +335,9 @@ def test_trusted_interactive_loop_executes_without_per_call_approval(cmd_env, fa
 
 def test_system_shell_works_and_stdin_is_closed(cmd_env):
     trust_workspace(cmd_env.workspace)
+    shell_command = "Write-Output 'shell-ok'" if os.name == "nt" else "printf 'shell-ok\\n'"
     with run_command_authorization(True):
-        echoed = run_tool("run_command", {"command": "Write-Output 'shell-ok'"})
+        echoed = run_tool("run_command", {"command": shell_command})
         eof = run_tool(
             "run_command",
             {"command": _py("import sys;print('eof:' + repr(sys.stdin.read()))")},
@@ -1306,6 +1307,7 @@ def test_detach_respects_policy_ask_deny_and_capability_rules(cmd_env):
     assert other.allow_local_command is False
 
 
+@needs_windows
 def test_detach_cwd_is_only_a_working_directory_not_a_boundary(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
     fake = _fake_detach_env(monkeypatch)
@@ -1335,6 +1337,7 @@ def test_detach_cwd_is_only_a_working_directory_not_a_boundary(cmd_env, monkeypa
     assert len(fake.calls) == 3
 
 
+@needs_windows
 def test_detach_console_program_is_spawned_directly_without_capturing_output(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
     (cmd_env.workspace / "sub").mkdir()
@@ -1368,6 +1371,7 @@ def test_detach_console_program_is_spawned_directly_without_capturing_output(cmd
     assert report.count("\n") >= 3
 
 
+@needs_windows
 def test_detach_gui_program_gets_no_console_and_no_muse_stdio(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
     fake = _fake_detach_env(monkeypatch, exit_code=None, program="C:/fake/explorer.exe", subsystem=2)
@@ -1390,6 +1394,7 @@ def test_detach_gui_program_gets_no_console_and_no_muse_stdio(cmd_env, monkeypat
     assert "已确认启动" not in report and "已启动（mode=detach）" not in report
 
 
+@needs_windows
 def test_detach_shell_wrapper_uses_powershell_and_reports_shell_layer_pid(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
     fake = _fake_detach_env(monkeypatch, exit_code=None, program=None)
@@ -1438,6 +1443,7 @@ def test_detach_shell_wrapper_uses_powershell_and_reports_shell_layer_pid(cmd_en
     assert "PID 515150 是 shell 包装层（powershell.exe -Command）的 PID" in report2
 
 
+@needs_windows
 def test_detach_shell_wrapper_refuses_when_no_powershell_is_found(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
     fake = _fake_detach_env(monkeypatch, exit_code=None, program=None, shell=None)
@@ -1448,6 +1454,7 @@ def test_detach_shell_wrapper_refuses_when_no_powershell_is_found(cmd_env, monke
     assert fake.state["polls"] == 0
 
 
+@needs_windows
 def test_detach_fast_exit_and_errors_are_not_reported_as_success(cmd_env, monkeypatch):
     trust_workspace(cmd_env.workspace)
 
